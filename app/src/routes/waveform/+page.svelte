@@ -5,12 +5,12 @@
 // RELEVANT FILES: app/src/lib/components/AnalogWaveform.svelte, app/src/lib/store.ts
 -->
 <script lang="ts">
-	import { analysisResult } from '$lib/store';
+	import { analysisResult } from '#lib/store.js';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import AnalogWaveform from '$lib/components/AnalogWaveform.svelte';
-	import Switch from '$lib/components/Switch.svelte';
+	import AnalogWaveform from '#lib/components/AnalogWaveform.svelte';
+	import Switch from '#lib/components/Switch.svelte';
 
 	interface Channel {
 		index: number;

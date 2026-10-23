@@ -5,7 +5,7 @@
 // RELEVANT FILES: app/src/routes/+page.svelte, app/src/lib/store.ts
 -->
 <script lang="ts">
-	import { analysisResult } from '$lib/store';
+	import { analysisResult } from '#lib/store.js';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 

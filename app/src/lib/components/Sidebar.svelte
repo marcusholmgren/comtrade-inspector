@@ -5,7 +5,7 @@
 	// RELEVANT FILES: app/src/routes/+layout.svelte, app/vite.config.ts
 
 	import { resolve } from '$app/paths';
-	import { analysisResult } from '$lib/store';
+	import { analysisResult } from '#lib/store.js';
 	import { page } from '$app/state';
 
 	let { isSidebarOpen, toggleSidebar } = $props<{
@@ -60,9 +60,9 @@
 			{#if $analysisResult}
 				<a
 					class="flex items-center gap-3 rounded-md px-3 py-2 hover:bg-[#283039]"
-					href={resolve('/info')}
-					class:bg-[var(--primary-color)]={page.url.pathname === `${resolve('/info')}`}
-					class:text-white={page.url.pathname === `${resolve('/info')}`}
+					href={resolve('info')}
+					class:bg-[var(--primary-color)]={page.url.pathname === `${resolve('info')}`}
+					class:text-white={page.url.pathname === `${resolve('info')}`}
 					onclick={handleLinkClick}
 				>
 					<span class="material-symbols-outlined">description</span>
@@ -70,9 +70,9 @@
 				</a>
 				<a
 					class="flex items-center gap-3 rounded-md px-3 py-2 hover:bg-[#283039]"
-					href={resolve('/waveform')}
-					class:bg-[var(--primary-color)]={page.url.pathname === `${resolve('/waveform')}`}
-					class:text-white={page.url.pathname === `${resolve('/waveform')}`}
+					href={resolve('waveform')}
+					class:bg-[var(--primary-color)]={page.url.pathname === `${resolve('waveform')}`}
+					class:text-white={page.url.pathname === `${resolve('waveform')}`}
 					onclick={handleLinkClick}
 				>
 					<span class="material-symbols-outlined">show_chart</span>

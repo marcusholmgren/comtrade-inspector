@@ -1,7 +1,3 @@
-<!-- app/src/routes/+layout.svelte -->
-<!-- The root layout component of the SvelteKit application, providing the sidebar and main layout. -->
-<!-- This file exists to define global styles, initialize common resources, log build details, and register the PWA service worker. -->
-<!-- RELEVANT FILES: app/src/routes/+layout.ts, app/src/app.html, app/vite.config.ts -->
 <script lang="ts">
 	// app/src/routes/+layout.svelte
 	// Defines the main layout structure, sidebar integration, and PWA manifest loading.
@@ -9,7 +5,7 @@
 	// RELEVANT FILES: app/src/routes/+layout.ts, app/vite.config.ts, app/src/app.d.ts
 
 	import '../app.css';
-	import Sidebar from '$lib/components/Sidebar.svelte';
+	import Sidebar from '#lib/components/Sidebar.svelte';
 	import { asset } from '$app/paths';
 	import { pwaInfo } from 'virtual:pwa-info';
 
@@ -48,9 +44,15 @@
 	});
 </script>
 
+<!-- app/src/routes/+layout.svelte -->
+<!-- The root layout component of the SvelteKit application, providing the sidebar and main layout. -->
+<!-- This file exists to define global styles, initialize common resources, log build details, and register the PWA service worker. -->
+<!-- RELEVANT FILES: app/src/routes/+layout.ts, app/src/app.html, app/vite.config.ts -->
+
 <svelte:head>
-	<link rel="icon" type="image/svg+xml" href={asset('/favicon.svg')} />
-	<link rel="alternate icon" href={asset('/favicon.svg')} />
+	<link rel="icon" type="image/svg+xml" href={asset('favicon.svg')} />
+
+	<link rel="alternate icon" href={asset('favicon.svg')} />
 	<!-- eslint-disable-next-line svelte/no-at-html-tags -->
 	{@html webManifestLink}
 	<style>
@@ -62,6 +64,7 @@
 
 <div class="flex min-h-screen">
 	<Sidebar {isSidebarOpen} {toggleSidebar} />
+
 	<main class="flex-1 p-8">
 		<button
 			class="fixed top-4 left-4 z-20 md:hidden"

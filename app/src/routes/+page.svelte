@@ -1,23 +1,17 @@
-<!--
-// app/src/routes/+page.svelte
-// This file contains the main page of the application.
-// This file exists to provide the main entry point for the user.
-// RELEVANT FILES: app/src/lib/components/Upload.svelte, app/src/routes/info/+page.svelte
--->
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { asset, resolve } from '$app/paths';
 	import init, { parse_comtrade } from 'comtrade_rust';
-	import Upload from '$lib/components/Upload.svelte';
-	import { analysisResult } from '$lib/store';
+	import Upload from '#lib/components/Upload.svelte';
+	import { analysisResult } from '#lib/store.js';
 
 	let initialized = $state(false);
 	let error = $state<string | null>(null);
 
 	onMount(async () => {
 		try {
-			await init({ module_or_path: asset('/comtrade_rust_bg.wasm') });
+			await init({ module_or_path: asset('comtrade_rust_bg.wasm') });
 			initialized = true;
 		} catch (err) {
 			console.error('Failed to initialize WASM:', err);
@@ -40,9 +34,16 @@
 			cffFileName: event.detail.cffFileName
 		};
 		analysisResult.set(result);
-		goto(resolve('/info'));
+		goto(resolve('info'));
 	}
 </script>
+
+<!--
+// app/src/routes/+page.svelte
+// This file contains the main page of the application.
+// This file exists to provide the main entry point for the user.
+// RELEVANT FILES: app/src/lib/components/Upload.svelte, app/src/routes/info/+page.svelte
+-->
 
 <div class="container mx-auto p-8">
 	{#if error}

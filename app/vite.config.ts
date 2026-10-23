@@ -1,15 +1,17 @@
 // app/vite.config.ts
-// Configures Vite, Vitest, and SvelteKitPWA plugin for the application.
-// This file exists to define the build options, test suites, and PWA setup.
-// RELEVANT FILES: app/svelte.config.js, app/package.json, app/src/app.d.ts
+// Configures Vite, Vitest, SvelteKit, and VitePWA plugin for the application.
+// This file exists to define the build options, adapter settings, test suites, and PWA setup.
+// RELEVANT FILES: app/package.json, app/src/app.d.ts
 
+import adapter from '@sveltejs/adapter-static';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import tailwindcss from '@tailwindcss/vite';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vitest/config';
 import { execSync } from 'child_process';
 import { readFileSync } from 'fs';
 import { playwright } from '@vitest/browser-playwright';
-import { SvelteKitPWA } from '@vite-pwa/sveltekit';
+import { VitePWA } from 'vite-plugin-pwa';
 
 const getGitHash = () => {
 	try {
@@ -37,8 +39,28 @@ export default defineConfig({
 	},
 	plugins: [
 		tailwindcss(),
-		sveltekit(),
-		SvelteKitPWA({
+		sveltekit({
+			// Consult https://svelte.dev/docs/kit/integrations
+			// for more information about preprocessors
+			preprocess: vitePreprocess(),
+
+			// adapter-auto only supports some environments, see https://svelte.dev/docs/kit/adapter-auto for a list.
+			// If your environment is not supported, or you settled on a specific environment, switch out the adapter.
+			// See https://svelte.dev/docs/kit/adapters for more information about adapters.
+			adapter: adapter({
+				pages: 'build',
+				assets: 'build',
+				fallback: 'index.html',
+				precompress: false
+			}),
+
+			paths: {
+				base: process.env.BASE_URL && process.env.BASE_URL !== '/' ? process.env.BASE_URL : ''
+			},
+			serviceWorker: { register: false }
+		}),
+
+		VitePWA({
 			registerType: 'autoUpdate',
 			manifest: {
 				name: 'COMTRADE inspector',
