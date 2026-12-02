@@ -13,6 +13,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 wasm-bindgen = "0.2.114"
 comtrade = { git = "https://github.com/marcusholmgren/comtrade.git", rev = "1fa4756ffee23250ef31e135bfe4d71b2b2d9c5e" }
+# Same chrono that comtrade uses; needed to format its date/time values.
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde-wasm-bindgen = "0.6.5"
 console_error_panic_hook = "0.1.7"
@@ -21,4 +23,3 @@ thiserror = "1"
 js-sys = "0.3.91"
 web-sys = { version = "0.3.91", features = ["console"] }
 regex = "1.11"
-chrono = "0.4.45"

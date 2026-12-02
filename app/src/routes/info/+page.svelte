@@ -40,6 +40,8 @@
 	interface ComtradeInfo extends FileInfo {
 		station: string;
 		recording_device_id: string;
+		// Ready for display, formatted in Rust exactly as the recorder wrote it
+		// (microseconds, and the UTC offset when the file has one).
 		start_time: string;
 		trigger_time: string;
 		data_format: string;
@@ -68,53 +70,9 @@
 		return () => unsubscribe();
 	});
 
-	// Date formatter used across the UI.
-	// We wrap formatting in a small helper to gracefully handle invalid or missing dates.
-	const dateFormater = new Intl.DateTimeFormat('en-US', {
-		year: 'numeric',
-		month: '2-digit',
-		day: '2-digit',
-		hour: '2-digit',
-		minute: '2-digit',
-		second: '2-digit',
-		fractionalSecondDigits: 3,
-		timeZoneName: 'short'
-	});
-
-	// Safely format a date-like input.
-	// - Accepts strings (ISO, numeric timestamps, etc.).
-	// - Returns a human readable string or a friendly placeholder when parsing fails.
-	const formatDate = (dateString: string | null | undefined) => {
-		// Show a clean placeholder for empty values.
-		if (!dateString) return '—';
-
-		// Try to construct a Date from the input.
-		const d = new Date(dateString);
-
-		// If the Date is invalid, try to coerce numeric strings (unix ms) and retry.
-		if (Number.isNaN(d.getTime())) {
-			const asNum = Number(dateString);
-			if (!Number.isNaN(asNum)) {
-				const d2 = new Date(asNum);
-				if (!Number.isNaN(d2.getTime())) {
-					try {
-						return dateFormater.format(d2);
-					} catch {
-						return 'Invalid date';
-					}
-				}
-			}
-			// Fallback when parsing fails.
-			return 'Invalid date';
-		}
-
-		// Normal case: valid Date object.
-		try {
-			return dateFormater.format(d);
-		} catch {
-			return 'Invalid date';
-		}
-	};
+	// The times are shown exactly as Rust formats them. Parsing them with
+	// `new Date()` failed in Safari, lost the microseconds, and labelled the
+	// recorder's time with the viewer's own time zone.
 </script>
 
 <header class="mb-8">
@@ -143,7 +101,7 @@
 				</div>
 				<div class="flex justify-between border-b border-[#3b4754] pb-2">
 					<p class="text-[#9dabb9]">Start Time</p>
-					<p>{formatDate(result.start_time)}</p>
+					<p>{result.start_time}</p>
 				</div>
 				<div class="flex justify-between border-b border-[#3b4754] pb-2">
 					<p class="text-[#9dabb9]">File Type</p>
@@ -151,7 +109,7 @@
 				</div>
 				<div class="flex justify-between border-b border-[#3b4754] pb-2">
 					<p class="text-[#9dabb9]">Trigger Time</p>
-					<p>{formatDate(result.trigger_time)}</p>
+					<p>{result.trigger_time}</p>
 				</div>
 				<div class="flex justify-between border-b border-[#3b4754] pb-2">
 					<p class="text-[#9dabb9]">Frequency</p>
@@ -225,7 +183,7 @@
 				</thead>
 				<tbody>
 					{#if result}
-						{#each result.analog_channels as channel (channel.index)}
+						{#each result.analog_channels as channel, position (position)}
 							<tr class="border-b border-[#3b4754]">
 								<td class="p-3 font-medium text-white">{channel.index}</td>
 								<td class="p-3 text-[#9dabb9]">{channel.circuit_component_being_monitored}</td>
@@ -269,7 +227,7 @@
 				</thead>
 				<tbody>
 					{#if result}
-						{#each result.digital_channels as channel (channel.index)}
+						{#each result.digital_channels as channel, position (position)}
 							<tr class="border-b border-[#3b4754]">
 								<td class="p-3 font-medium">{channel.index}</td>
 								<td class="p-3 text-[#9dabb9]">{channel.name}</td>

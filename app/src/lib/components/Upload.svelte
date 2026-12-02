@@ -15,6 +15,9 @@
 	let isDragging = $state(false);
 	let error = $state<string | null>(null);
 	let selectedEncoding = $state('utf-8');
+	// True while a file is being parsed. Parsing blocks the page, so the
+	// button shows a message first, to show the click was received.
+	let isAnalysing = $state(false);
 
 	const dispatch = createEventDispatcher<{
 		analyse: {
@@ -68,6 +71,12 @@
 
 	async function analyseFiles() {
 		error = null;
+		isAnalysing = true;
+		// `parse_comtrade` runs on the main thread and blocks the page. Wait
+		// until the browser has painted the "Analysing…" state before starting:
+		// requestAnimationFrame runs just before the next paint, and setTimeout
+		// then runs just after it.
+		await new Promise((done) => requestAnimationFrame(() => setTimeout(done)));
 		try {
 			let result;
 			let fileInfo;
@@ -91,6 +100,8 @@
 			});
 		} catch (e) {
 			error = e instanceof Error ? e.message : String(e);
+		} finally {
+			isAnalysing = false;
 		}
 	}
 </script>
@@ -185,9 +196,10 @@
 			<div class="mt-6 text-center">
 				<button
 					onclick={analyseFiles}
+					disabled={isAnalysing}
 					class="rounded-md bg-green-600 px-8 py-3 text-lg font-semibold text-white shadow-lg transition-colors hover:bg-green-500 disabled:cursor-not-allowed disabled:bg-gray-600"
 				>
-					Analyse
+					{isAnalysing ? 'Analysing…' : 'Analyse'}
 				</button>
 			</div>
 		{/if}

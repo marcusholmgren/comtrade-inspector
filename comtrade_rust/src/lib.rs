@@ -3,10 +3,13 @@
 // This file exists to parse COMTRADE files and return the information to the Svelte frontend.
 // RELEVANT FILES: app/src/routes/info/+page.svelte, app/src/routes/waveform/+page.svelte, app/src/lib/components/AnalogWaveform.svelte
 
+use chrono::{FixedOffset, NaiveDateTime, Timelike};
 use comtrade::{Comtrade, ComtradeParserBuilder, DataFormat, StatusChannel};
 use encoding_rs::Encoding;
+use js_sys::{Float64Array, Reflect};
 use regex::bytes::Regex as BytesRegex;
 use serde::Serialize;
+use std::collections::BTreeSet;
 use wasm_bindgen::prelude::*;
 
 pub const GIT_HASH: &str = env!("GIT_HASH");
@@ -45,11 +48,31 @@ fn data_format_to_str(format: &DataFormat) -> &'static str {
     }
 }
 
-/// The comtrade library marks a missing sample as `f64::NAN`.
-/// We turn it into `None`, which becomes `null` in JavaScript.
-/// uPlot draws `null` as a gap, so the engineer can see where data is missing.
-fn nan_to_none(value: f64) -> Option<f64> {
-    if value.is_nan() { None } else { Some(value) }
+/// Formats a COMTRADE date/time for display, exactly as the recorder wrote it.
+///
+/// The time is *not* converted to the viewer's time zone: the recorder's
+/// clock is what matters when comparing events. Microseconds are always
+/// shown, nanoseconds when the file has them. The UTC offset comes from the
+/// file (2013 revision). Older files do not record it, and we say so.
+fn format_time(time: NaiveDateTime, offset: Option<FixedOffset>) -> String {
+    let fraction = if time.nanosecond().is_multiple_of(1000) {
+        "%.6f"
+    } else {
+        "%.9f"
+    };
+    let text = time
+        .format(&format!("%Y-%m-%d %H:%M:%S{fraction}"))
+        .to_string();
+    match offset {
+        Some(offset) => format!("{text} UTC{offset}"),
+        None => format!("{text} (recorder time, UTC offset not in file)"),
+    }
+}
+
+/// Returns the channel indexes that are used more than once, in order.
+fn duplicate_indexes(indexes: impl Iterator<Item = usize>) -> BTreeSet<usize> {
+    let mut seen = BTreeSet::new();
+    indexes.filter(|&index| !seen.insert(index)).collect()
 }
 
 /// Represents a single analog channel from a COMTRADE file, formatted for serialization.
@@ -73,12 +96,13 @@ pub struct SerializableAnalogChannel {
     pub phase: String,
     /// The component of the power system circuit being monitored.
     pub circuit_component_being_monitored: String,
-    /// The waveform data for this channel. `None` (null in JS) marks a missing sample.
-    pub values: Vec<Option<f64>>,
-    /// The primary scaled waveform data. `None` (null in JS) marks a missing sample.
-    pub primary_values: Vec<Option<f64>>,
-    /// The secondary scaled waveform data. `None` (null in JS) marks a missing sample.
-    pub secondary_values: Vec<Option<f64>>,
+    /// The waveform data for this channel. `NaN` marks a missing sample.
+    ///
+    /// Skipped by serde: `to_js` sends it as a `Float64Array`. Primary and
+    /// secondary values, and skewed timestamps, are computed in JS from the
+    /// factors below, only for the channels that are plotted.
+    #[serde(skip)]
+    pub values: Vec<f64>,
     /// The scaling mode (e.g., "Primary", "Secondary").
     pub scaling_mode: String,
     /// The primary factor.
@@ -87,8 +111,6 @@ pub struct SerializableAnalogChannel {
     pub secondary_factor: f64,
     /// The skew offset in microseconds.
     pub skew: f64,
-    /// Skew-adjusted absolute sample times for this channel (see `ComtradeInfo::timestamps`).
-    pub skew_timestamps: Vec<f64>,
 }
 
 /// Represents a single digital channel from a COMTRADE file, formatted for serialization.
@@ -121,12 +143,10 @@ pub struct ComtradeInfo {
     /// The identifier of the recording device (recorder ID).
     pub recording_device_id: String,
 
-    /// Human-readable start timestamp of the recording as produced by the
-    /// underlying COMTRADE library. Typically an ISO-like string.
+    /// Start time of the recording, ready for display (see `format_time`).
     pub start_time: String,
 
-    /// Human-readable trigger timestamp of the recorded event. Useful for UI
-    /// display and understanding the event relative to the recording.
+    /// Trigger time of the recorded event, ready for display (see `format_time`).
     pub trigger_time: String,
 
     /// The data format of the DAT file (e.g., "ASCII", "BINARY").
@@ -148,6 +168,9 @@ pub struct ComtradeInfo {
     /// the start time plus the library's sample times, which come from the
     /// sampling rates, or from the DAT file timestamps when there is no fixed
     /// sampling rate. Aligns with the per-channel sample arrays.
+    ///
+    /// Skipped by serde: `to_js` sends it as a `Float64Array`.
+    #[serde(skip)]
     pub timestamps: Vec<f64>,
 
     /// Non-fatal warnings encountered during parsing or analysis. These are
@@ -200,13 +223,31 @@ pub fn parse_comtrade(
         .unwrap_or(encoding_rs::UTF_8);
 
     let comtrade = parse_files(cfg_file, dat_file, cff_file, encoding)?;
-    let info = build_info(&comtrade);
+    let info = build_info(comtrade);
+    to_js(&info).map_err(|e| WasmComtradeError::SerializationError(format!("{e:?}")))
+}
 
-    // Serialize `None` as `null` (the default is `undefined`), so missing
-    // samples are explicit gaps in the JS arrays.
-    let serializer = serde_wasm_bindgen::Serializer::new().serialize_missing_as_null(true);
-    info.serialize(&serializer)
-        .map_err(|e| WasmComtradeError::SerializationError(e.to_string()))
+/// Converts the result to a JS object.
+///
+/// The big number arrays (timestamps and channel values) become
+/// `Float64Array`s: one block of 8 bytes per sample. serde would make a JS
+/// Array with one boxed number per sample, which uses several times more
+/// memory and is much slower to create.
+fn to_js(info: &ComtradeInfo) -> Result<JsValue, JsValue> {
+    let js = serde_wasm_bindgen::to_value(info)?;
+    Reflect::set(
+        &js,
+        &"timestamps".into(),
+        &Float64Array::from(info.timestamps.as_slice()),
+    )?;
+
+    let channels = Reflect::get(&js, &"analog_channels".into())?;
+    for (i, channel) in info.analog_channels.iter().enumerate() {
+        let js_channel = Reflect::get_u32(&channels, i as u32)?;
+        let values = Float64Array::from(channel.values.as_slice());
+        Reflect::set(&js_channel, &"values".into(), &values)?;
+    }
+    Ok(js)
 }
 
 /// The raw sections of a CFF file. Each slice starts on the line after its header.
@@ -415,56 +456,16 @@ fn first_trip(channel: &StatusChannel, timestamps: &[f64], from: f64) -> Option<
 
 /// Builds the result sent to the frontend: channel data, timestamps and
 /// simple automated analysis. Never panics: every lookup uses `get` or `zip`.
-fn build_info(comtrade: &Comtrade) -> ComtradeInfo {
+///
+/// Takes ownership of `comtrade`, so the sample data is moved into the
+/// result instead of copied. For big recordings that halves peak memory.
+fn build_info(comtrade: Comtrade) -> ComtradeInfo {
     // Sample times from the library, in seconds since the first sample. The
     // library uses the sampling rates, or the DAT timestamps when there is no
     // fixed rate, and applies the timestamp multiplier. One entry per sample.
     // The analysis below works on these relative times, so the notes give
     // seconds from the recording start.
     let timestamps = &comtrade.timestamps;
-
-    // The graphs get absolute times: the start time plus each relative time.
-    let start = start_time_seconds(comtrade);
-    let absolute_timestamps: Vec<f64> = timestamps.iter().map(|t| start + t).collect();
-
-    let analog_channels: Vec<SerializableAnalogChannel> = comtrade
-        .analog_channels
-        .iter()
-        .map(|ch| {
-            let n = ch.data.len();
-            SerializableAnalogChannel {
-                index: ch.config.index.get() as u32,
-                name: ch.config.name.clone(),
-                units: ch.config.units.clone(),
-                min_value: ch.config.min_value,
-                max_value: ch.config.max_value,
-                multiplier: ch.config.multiplier,
-                offset_adder: ch.config.offset_adder,
-                phase: ch.config.phase.clone(),
-                circuit_component_being_monitored: ch
-                    .config
-                    .circuit_component_being_monitored
-                    .clone(),
-                values: ch.data.iter().copied().map(nan_to_none).collect(),
-                primary_values: (0..n)
-                    .map(|i| ch.primary_value(i).and_then(nan_to_none))
-                    .collect(),
-                secondary_values: (0..n)
-                    .map(|i| ch.secondary_value(i).and_then(nan_to_none))
-                    .collect(),
-                scaling_mode: match ch.config.scaling_mode {
-                    comtrade::AnalogScalingMode::Primary => "Primary".to_string(),
-                    comtrade::AnalogScalingMode::Secondary => "Secondary".to_string(),
-                },
-                primary_factor: ch.config.primary_factor,
-                secondary_factor: ch.config.secondary_factor,
-                skew: ch.config.skew,
-                skew_timestamps: (0..n)
-                    .filter_map(|i| ch.timestamp_at(i, &absolute_timestamps))
-                    .collect(),
-            }
-        })
-        .collect();
 
     let digital_channels: Vec<SerializableDigitalChannel> = comtrade
         .status_channels
@@ -484,6 +485,27 @@ fn build_info(comtrade: &Comtrade) -> ComtradeInfo {
             comtrade.analog_channels.len(),
             comtrade.status_channels.len()
         ));
+    }
+
+    // Every channel must have its own index. The parser accepts duplicates,
+    // but then it is unclear which channel a value or a trip belongs to.
+    let analog_indexes = comtrade
+        .analog_channels
+        .iter()
+        .map(|ch| ch.config.index.get());
+    let status_indexes = comtrade
+        .status_channels
+        .iter()
+        .map(|ch| ch.config.index.get());
+    for (kind, duplicates) in [
+        ("analog", duplicate_indexes(analog_indexes)),
+        ("digital", duplicate_indexes(status_indexes)),
+    ] {
+        for index in duplicates {
+            errors.push(format!(
+                "The {kind} channel index {index} is used more than once."
+            ));
+        }
     }
 
     // Check frequency
@@ -514,7 +536,9 @@ fn build_info(comtrade: &Comtrade) -> ComtradeInfo {
         if !(period.is_finite() && period > 0.0) || !(units == "v" || units == "kv") {
             continue;
         }
-        if let Some(&detected) = detect_sag(&ch.data, timestamps, period).and_then(|i| timestamps.get(i)) {
+        if let Some(&detected) =
+            detect_sag(&ch.data, timestamps, period).and_then(|i| timestamps.get(i))
+        {
             analysis_notes.push(format!(
                 "Possible voltage sag on channel '{}', detected at {:.4} s after recording start \
                  (one-cycle RMS below {:.0}% of the first cycle). It started up to one cycle \
@@ -561,20 +585,59 @@ fn build_info(comtrade: &Comtrade) -> ComtradeInfo {
         }
     }
 
+    // Everything that needs the whole `comtrade` is computed before the data
+    // is moved out of it below.
+    // The graphs get absolute times: the start time plus each relative time.
+    let start = start_time_seconds(&comtrade);
+    let trigger_timestamp = start + trigger_offset_seconds(&comtrade);
+    let start_time = format_time(comtrade.start_time, comtrade.time_offset);
+    let trigger_time = format_time(comtrade.trigger_time, comtrade.time_offset);
+    let data_format = data_format_to_str(&comtrade.data_format).to_string();
+
+    // Shift the times in place, so they are moved, not copied.
+    let mut timestamps = comtrade.timestamps;
+    for t in &mut timestamps {
+        *t += start;
+    }
+
+    let analog_channels: Vec<SerializableAnalogChannel> = comtrade
+        .analog_channels
+        .into_iter()
+        .map(|ch| SerializableAnalogChannel {
+            index: ch.config.index.get() as u32,
+            name: ch.config.name,
+            units: ch.config.units,
+            min_value: ch.config.min_value,
+            max_value: ch.config.max_value,
+            multiplier: ch.config.multiplier,
+            offset_adder: ch.config.offset_adder,
+            phase: ch.config.phase,
+            circuit_component_being_monitored: ch.config.circuit_component_being_monitored,
+            values: ch.data, // Moved, not copied.
+            scaling_mode: match ch.config.scaling_mode {
+                comtrade::AnalogScalingMode::Primary => "Primary".to_string(),
+                comtrade::AnalogScalingMode::Secondary => "Secondary".to_string(),
+            },
+            primary_factor: ch.config.primary_factor,
+            secondary_factor: ch.config.secondary_factor,
+            skew: ch.config.skew,
+        })
+        .collect();
+
     ComtradeInfo {
-        station: comtrade.station_name.clone(),
-        recording_device_id: comtrade.recording_device_id.clone(),
-        start_time: comtrade.start_time.to_string(),
-        trigger_time: comtrade.trigger_time.to_string(),
-        data_format: data_format_to_str(&comtrade.data_format).to_string(),
+        station: comtrade.station_name,
+        recording_device_id: comtrade.recording_device_id,
+        start_time,
+        trigger_time,
+        data_format,
         frequency: comtrade.line_frequency,
         analog_channels,
         digital_channels,
-        timestamps: absolute_timestamps,
+        timestamps,
         warnings,
         errors,
         analysis_notes,
-        trigger_timestamp: start + trigger_offset_seconds(comtrade),
+        trigger_timestamp,
     }
 }
 
@@ -629,24 +692,69 @@ mod tests {
     /// f64 Unix time has a resolution of about 0.24 µs, so compare within 1 µs.
     #[test]
     fn no_fixed_rate_uses_dat_timestamps() {
-        let info = build_info(&parse(CFG_NO_FIXED_RATE, DAT_NO_FIXED_RATE));
+        let info = build_info(parse(CFG_NO_FIXED_RATE, DAT_NO_FIXED_RATE));
         let expected = [0.0, 0.000_25, 0.000_5, 0.001_25];
         assert_eq!(info.timestamps.len(), expected.len());
         for (t, e) in info.timestamps.iter().zip(expected) {
             assert!((t - START_2020 - e).abs() < 1e-6, "{t} != start + {e}");
         }
         assert!((info.trigger_timestamp - START_2020 - 0.001).abs() < 1e-6);
-        assert_eq!(info.analog_channels[0].skew_timestamps.len(), 4);
+        assert_eq!(info.analog_channels[0].values.len(), 4);
     }
 
-    /// C3: a missing sample is sent as `None` (null in JS), not as NaN.
+    /// C3: a missing sample stays NaN in the Float64Array sent to JS.
+    /// The frontend turns NaN into null (a gap) for the plotted channels.
     #[test]
-    fn missing_sample_is_none() {
-        let info = build_info(&parse(CFG_NO_FIXED_RATE, DAT_NO_FIXED_RATE));
-        let ch = &info.analog_channels[0];
-        assert_eq!(ch.values, vec![Some(100.0), Some(100.0), None, Some(100.0)]);
-        assert_eq!(ch.primary_values[2], None);
-        assert_eq!(ch.secondary_values[2], None);
+    fn missing_sample_is_nan() {
+        let info = build_info(parse(CFG_NO_FIXED_RATE, DAT_NO_FIXED_RATE));
+        let values = &info.analog_channels[0].values;
+        assert_eq!(values[..2], [100.0, 100.0]);
+        assert!(values[2].is_nan());
+        assert_eq!(values[3], 100.0);
+    }
+
+    /// H4: times are shown as the recorder wrote them, with microseconds,
+    /// and the UTC offset only when the file has one.
+    #[test]
+    fn times_are_formatted_for_display() {
+        let info = build_info(parse(CFG_NO_FIXED_RATE, DAT_NO_FIXED_RATE));
+        assert_eq!(
+            info.start_time,
+            "2020-01-01 00:00:00.000000 (recorder time, UTC offset not in file)"
+        );
+        assert_eq!(
+            info.trigger_time,
+            "2020-01-01 00:00:00.001000 (recorder time, UTC offset not in file)"
+        );
+
+        let time = chrono::NaiveDate::from_ymd_opt(2021, 2, 17)
+            .unwrap()
+            .and_hms_nano_opt(17, 37, 12, 422_969_065)
+            .unwrap();
+        let offset = FixedOffset::west_opt(5 * 3600 + 30 * 60);
+        assert_eq!(
+            format_time(time, offset),
+            "2021-02-17 17:37:12.422969065 UTC-05:30"
+        );
+    }
+
+    /// H6: duplicate channel indexes are reported as a conformance error.
+    #[test]
+    fn duplicate_channel_indexes_are_reported() {
+        let cfg = CFG_NO_FIXED_RATE.replace("2,1A,1D", "3,2A,1D").replace(
+            "1,VA,A,Bus1,V,1.0,0.0,0,-32767,32767,1,1,P\n",
+            "1,VA,A,Bus1,V,1.0,0.0,0,-32767,32767,1,1,P\n1,VB,B,Bus1,V,1.0,0.0,0,-32767,32767,1,1,P\n",
+        );
+        let dat = "1,0,100,100,0\n2,250,100,100,0\n";
+        let info = build_info(parse(&cfg, dat));
+        assert_eq!(
+            info.errors,
+            vec!["The analog channel index 1 is used more than once."]
+        );
+        assert_eq!(
+            duplicate_indexes([1, 2, 2, 2, 3, 1].into_iter()),
+            BTreeSet::from([1, 2])
+        );
     }
 
     /// One 50 Hz power cycle, in seconds.
@@ -682,9 +790,15 @@ mod tests {
 
     #[test]
     fn no_sag_on_steady_signal() {
-        assert_eq!(detect_sag(&[100.0; 300], &times(300, 1000.0), PERIOD_50HZ), None);
+        assert_eq!(
+            detect_sag(&[100.0; 300], &times(300, 1000.0), PERIOD_50HZ),
+            None
+        );
         assert_eq!(detect_sag(&[], &[], PERIOD_50HZ), None);
-        assert_eq!(detect_sag(&[f64::NAN; 100], &times(100, 1000.0), PERIOD_50HZ), None);
+        assert_eq!(
+            detect_sag(&[f64::NAN; 100], &times(100, 1000.0), PERIOD_50HZ),
+            None
+        );
     }
 
     /// H1: at 10 kHz the old 50-sample window was a quarter cycle. Its RMS
@@ -692,7 +806,10 @@ mod tests {
     #[test]
     fn no_false_sag_on_healthy_sine_at_high_sample_rate() {
         let (n, rate) = (10_000, 10_000.0); // 1 second, 200 samples per cycle.
-        assert_eq!(detect_sag(&sine(n, rate, n), &times(n, rate), PERIOD_50HZ), None);
+        assert_eq!(
+            detect_sag(&sine(n, rate, n), &times(n, rate), PERIOD_50HZ),
+            None
+        );
     }
 
     /// H1: a real sag is found within one cycle of its onset, at any sample rate.
@@ -745,9 +862,11 @@ mod tests {
     #[test]
     fn active_low_trip_is_detected_at_the_change() {
         // TRIP is 1 (normal) until sample 140, then 0: a trip at 140 ms.
-        let info = build_info(&sag_recording(1, |i| u8::from(i < 140)));
+        let info = build_info(sag_recording(1, |i| u8::from(i < 140)));
         assert!(
-            info.analysis_notes.iter().any(|n| n.contains("'TRIP' detected at 0.1400 s")),
+            info.analysis_notes
+                .iter()
+                .any(|n| n.contains("'TRIP' detected at 0.1400 s")),
             "notes: {:?}",
             info.analysis_notes
         );
@@ -760,7 +879,7 @@ mod tests {
     /// H2: a trip that is already active before the sag is not a new trip.
     #[test]
     fn trip_active_from_the_start_is_not_a_trip() {
-        let info = build_info(&sag_recording(0, |_| 1));
+        let info = build_info(sag_recording(0, |_| 1));
         assert!(
             info.warnings.iter().any(|w| w.contains("No trip signal")),
             "warnings: {:?}",
@@ -773,19 +892,35 @@ mod tests {
     #[test]
     fn sag_detection_needs_a_line_frequency() {
         let mut comtrade = sag_recording(0, |i| u8::from(i >= 140));
-        assert!(build_info(&comtrade).analysis_notes.iter().any(|n| n.contains("voltage sag")));
+        assert!(
+            build_info(comtrade.clone())
+                .analysis_notes
+                .iter()
+                .any(|n| n.contains("voltage sag"))
+        );
 
         comtrade.line_frequency = 0.0;
-        let info = build_info(&comtrade);
-        assert!(info.analysis_notes.is_empty(), "notes: {:?}", info.analysis_notes);
-        assert!(info.warnings.iter().any(|w| w.contains("line frequency is not set")));
+        let info = build_info(comtrade);
+        assert!(
+            info.analysis_notes.is_empty(),
+            "notes: {:?}",
+            info.analysis_notes
+        );
+        assert!(
+            info.warnings
+                .iter()
+                .any(|w| w.contains("line frequency is not set"))
+        );
     }
 
     /// C1: bad input returns an error instead of panicking.
     #[test]
     fn invalid_input_returns_errors() {
         let none = parse_files(None, None, None, encoding_rs::UTF_8);
-        assert!(matches!(none, Err(WasmComtradeError::InvalidFileCombination(_))));
+        assert!(matches!(
+            none,
+            Err(WasmComtradeError::InvalidFileCombination(_))
+        ));
 
         let cff_without_cfg = parse_files(
             None,
@@ -793,7 +928,10 @@ mod tests {
             Some(b"--- file type: DAT ASCII ---\n1,0,1\n".as_slice().into()),
             encoding_rs::UTF_8,
         );
-        assert!(matches!(cff_without_cfg, Err(WasmComtradeError::InvalidFileCombination(_))));
+        assert!(matches!(
+            cff_without_cfg,
+            Err(WasmComtradeError::InvalidFileCombination(_))
+        ));
     }
 
     #[test]
@@ -839,7 +977,8 @@ mod tests {
         }
         cff.extend(b"\r\n");
 
-        let comtrade = parse_files(None, None, Some(cff.into()), encoding_rs::UTF_8).expect("parse");
+        let comtrade =
+            parse_files(None, None, Some(cff.into()), encoding_rs::UTF_8).expect("parse");
         assert_eq!(comtrade.analog_channels[0].data, vec![1.5, -2.25, 3.0]);
     }
 }
