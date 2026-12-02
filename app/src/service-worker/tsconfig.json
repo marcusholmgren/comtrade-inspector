@@ -1,0 +1,11 @@
+// app/src/service-worker/tsconfig.json
+// TypeScript settings for the service worker (WebWorker types instead of DOM types).
+// This file exists because SvelteKit 3 type-checks the service worker separately from the app.
+// RELEVANT FILES: app/src/service-worker/index.ts, app/tsconfig.json
+{
+	"extends": "$app/tsconfig/service-worker",
+	"compilerOptions": {
+		"strict": true
+	},
+	"include": ["."]
+}
