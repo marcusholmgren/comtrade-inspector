@@ -29,6 +29,12 @@ const getVersion = () => {
 	}
 };
 
+/** The base path for SvelteKit: '' for the root, otherwise '/something' (no trailing slash). */
+const basePath = (value: string | undefined): '' | `/${string}` => {
+	const trimmed = (value ?? '').replace(/\/+$/, '');
+	return trimmed.startsWith('/') ? (trimmed as `/${string}`) : '';
+};
+
 export default defineConfig({
 	define: {
 		__APP_VERSION__: JSON.stringify(getVersion()),
@@ -52,7 +58,9 @@ export default defineConfig({
 			}),
 
 			paths: {
-				base: process.env.BASE_URL && process.env.BASE_URL !== '/' ? process.env.BASE_URL : ''
+				// GitHub Pages serves the app under /<repository name>, set by CI in BASE_URL.
+				// SvelteKit only accepts '' or a path starting with '/'.
+				base: basePath(process.env.BASE_URL)
 			}
 			// The service worker in src/service-worker/ is registered automatically by SvelteKit.
 		})

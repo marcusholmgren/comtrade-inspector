@@ -208,9 +208,9 @@
 				class="mt-6 flex flex-wrap gap-x-8 gap-y-4 rounded-lg border border-gray-700/50 bg-gray-800/40 p-4"
 			>
 				<div>
-					<label for="scale-select" class="block text-sm font-semibold text-gray-300"
-						>Plotting Scale</label
-					>
+					<label for="scale-select" class="block text-sm font-semibold text-gray-300">
+						Plotting Scale
+					</label>
 					<select
 						id="scale-select"
 						bind:value={plottingScale}

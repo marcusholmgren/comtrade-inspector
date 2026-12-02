@@ -2,12 +2,34 @@
 // app/src/lib/components/Upload.svelte
 // This file contains the Svelte component for the file upload view.
 // This file exists to provide a user interface for uploading COMTRADE files to be analyzed.
-// RELEVANT FILES: app/src/routes/+page.svelte, comtrade_rust/src/lib.rs
+// RELEVANT FILES: app/src/routes/+page.svelte, app/src/lib/components/Upload.svelte.spec.ts, comtrade_rust/src/lib.rs
 -->
-<script lang="ts">
-	import { createEventDispatcher } from 'svelte';
+<script lang="ts" module>
+	/** What the parent gets after a successful parse. */
+	export interface AnalyseResult {
+		data: unknown;
+		cfgFileName?: string;
+		datFileName?: string;
+		cffFileName?: string;
+	}
+</script>
 
-	let { parse_comtrade } = $props();
+<script lang="ts">
+	interface Props {
+		// The WASM parser: (cfg, dat, cff, encoding) => result. Passed in, so
+		// tests can use a fake parser instead of loading the WASM module.
+		parse_comtrade: (
+			cfg: Uint8Array | null,
+			dat: Uint8Array | null,
+			cff: Uint8Array | null,
+			encoding: string
+		) => unknown;
+		// Called with the parse result. A callback prop replaces
+		// createEventDispatcher, which is deprecated in Svelte 5.
+		onanalyse: (result: AnalyseResult) => void;
+	}
+
+	let { parse_comtrade, onanalyse }: Props = $props();
 
 	let cfgFile = $state<File | null>(null);
 	let datFile = $state<File | null>(null);
@@ -19,14 +41,14 @@
 	// button shows a message first, to show the click was received.
 	let isAnalysing = $state(false);
 
-	const dispatch = createEventDispatcher<{
-		analyse: {
-			data: unknown;
-			cfgFileName?: string;
-			datFileName?: string;
-			cffFileName?: string;
-		};
-	}>();
+	/** A file name without its extension, lower case: "Fault_01.CFG" -> "fault_01". */
+	const baseName = (file: File) => file.name.replace(/\.[^.]*$/, '').toLowerCase();
+
+	// A CFG and DAT pair normally shares its name. Different names may mean the
+	// files come from two recordings, which gives wrong results without an error.
+	const nameMismatch = $derived(
+		cfgFile !== null && datFile !== null && baseName(cfgFile) !== baseName(datFile)
+	);
 
 	function handleFiles(files: FileList) {
 		for (const file of files) {
@@ -94,10 +116,7 @@
 				return;
 			}
 
-			dispatch('analyse', {
-				data: result,
-				...fileInfo
-			});
+			onanalyse({ data: result, ...fileInfo });
 		} catch (e) {
 			error = e instanceof Error ? e.message : String(e);
 		} finally {
@@ -153,34 +172,44 @@
 			{#if cffFile}
 				<div class="flex items-center justify-between rounded bg-gray-800 p-2">
 					<span class="text-white">{cffFile.name}</span>
-					<button onclick={() => (cffFile = null)} class="text-red-500 hover:text-red-400"
-						>Remove</button
-					>
+					<button onclick={() => (cffFile = null)} class="text-red-500 hover:text-red-400">
+						Remove
+					</button>
 				</div>
 			{/if}
 			{#if cfgFile}
 				<div class="flex items-center justify-between rounded bg-gray-800 p-2">
 					<span class="text-white">{cfgFile.name}</span>
-					<button onclick={() => (cfgFile = null)} class="text-red-500 hover:text-red-400"
-						>Remove</button
-					>
+					<button onclick={() => (cfgFile = null)} class="text-red-500 hover:text-red-400">
+						Remove
+					</button>
 				</div>
 			{/if}
 			{#if datFile}
 				<div class="flex items-center justify-between rounded bg-gray-800 p-2">
 					<span class="text-white">{datFile.name}</span>
-					<button onclick={() => (datFile = null)} class="text-red-500 hover:text-red-400"
-						>Remove</button
-					>
+					<button onclick={() => (datFile = null)} class="text-red-500 hover:text-red-400">
+						Remove
+					</button>
 				</div>
 			{/if}
 		</div>
 
+		{#if nameMismatch}
+			<div
+				role="alert"
+				class="mt-4 rounded-md border border-yellow-500/50 bg-yellow-900/50 p-3 text-sm text-yellow-200"
+			>
+				The CFG and DAT files have different names ({cfgFile?.name}, {datFile?.name}). Make sure
+				they belong to the same recording.
+			</div>
+		{/if}
+
 		{#if (cfgFile && datFile) || cffFile}
 			<div class="mt-4">
-				<label for="encoding-select" class="block text-sm font-medium text-gray-300"
-					>{cffFile ? 'CFF' : 'CFG'} File Encoding:</label
-				>
+				<label for="encoding-select" class="block text-sm font-medium text-gray-300">
+					{cffFile ? 'CFF' : 'CFG'} File Encoding:
+				</label>
 				<select
 					id="encoding-select"
 					bind:value={selectedEncoding}

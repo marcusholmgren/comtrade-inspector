@@ -738,6 +738,67 @@ mod tests {
         );
     }
 
+    // Tests with real recorder files, copied from the comtrade repository's
+    // test fixtures (comtrade_rust/tests/fixtures/).
+
+    /// A real binary (Float32) CFF file gives the same data as the library's
+    /// own CFF parser. Before the C4 fix, every value was garbage.
+    #[test]
+    fn fixture_binary_cff_matches_the_library() {
+        let cff = include_bytes!("../tests/fixtures/sample_float32.cff");
+        let ours = parse_files(None, None, Some(cff.as_slice().into()), encoding_rs::UTF_8)
+            .expect("parse");
+        let library = ComtradeParserBuilder::new()
+            .cff_file(std::io::Cursor::new(cff.to_vec()))
+            .build()
+            .parse()
+            .expect("library parse");
+
+        assert_eq!(ours.timestamps.len(), 301);
+        assert_eq!(ours.timestamps, library.timestamps);
+        for (a, b) in ours.analog_channels.iter().zip(&library.analog_channels) {
+            assert_eq!(a.data, b.data);
+        }
+        for (a, b) in ours.status_channels.iter().zip(&library.status_channels) {
+            assert_eq!(a.data, b.data);
+        }
+
+        // Nanosecond timestamps in the file are kept for display.
+        let info = build_info(ours);
+        assert_eq!(info.start_time, "2021-02-17 17:37:12.422969065 UTC+00:00");
+        assert!((info.trigger_timestamp - 1.5).abs() < 1e-9);
+    }
+
+    /// A real 2013 ASCII file: the UTC offset (time_code -5h30) is shown, and
+    /// the trigger is 32.5 ms after the start, with microsecond precision.
+    #[test]
+    fn fixture_2013_ascii_times() {
+        let info = build_info(parse(
+            include_str!("../tests/fixtures/sample_2013_ascii.cfg"),
+            include_str!("../tests/fixtures/sample_2013_ascii.dat"),
+        ));
+        assert_eq!(info.start_time, "2011-01-12 05:55:30.750110 UTC-05:30");
+        assert_eq!(info.trigger_time, "2011-01-12 05:55:30.782610 UTC-05:30");
+        assert!((info.trigger_timestamp - 0.0325).abs() < 1e-9);
+        assert_eq!(info.timestamps.len(), 40);
+        assert!(info.errors.is_empty(), "errors: {:?}", info.errors);
+    }
+
+    /// Two sampling-rate sections (1000 Hz, then 100 Hz): each sample comes one
+    /// period of its own section after the previous one (C2).
+    #[test]
+    fn fixture_multi_rate_timestamps() {
+        let info = build_info(parse(
+            include_str!("../tests/fixtures/multi_rate.cfg"),
+            include_str!("../tests/fixtures/multi_rate.dat"),
+        ));
+        let expected = [0.0, 0.001, 0.011, 0.021];
+        assert_eq!(info.timestamps.len(), expected.len());
+        for (t, e) in info.timestamps.iter().zip(expected) {
+            assert!((t - e).abs() < 1e-12, "{t} != {e}");
+        }
+    }
+
     /// H6: duplicate channel indexes are reported as a conformance error.
     #[test]
     fn duplicate_channel_indexes_are_reported() {

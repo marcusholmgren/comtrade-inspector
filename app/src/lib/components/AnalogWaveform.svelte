@@ -9,14 +9,16 @@
 	import 'uplot/dist/uPlot.min.css';
 	import type uPlot from 'uplot';
 
-	let { timestamps, series, title, trigger_timestamp } = $props<{
+	interface Props {
 		// Seconds since the recording start. uPlot accepts typed arrays directly.
 		timestamps: number[] | Float64Array;
 		// `null` marks a missing sample. uPlot draws it as a gap in the line.
 		series: { name: string; values: (number | null)[]; color: string }[];
 		title: string;
 		trigger_timestamp: number;
-	}>();
+	}
+
+	let { timestamps, series, title, trigger_timestamp }: Props = $props();
 
 	let chartContainer: HTMLDivElement;
 	let plot: uPlot | null = null;

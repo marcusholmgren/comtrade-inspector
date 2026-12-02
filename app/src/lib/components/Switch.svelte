@@ -1,15 +1,21 @@
+<!--
+// app/src/lib/components/Switch.svelte
+// An accessible on/off switch with a label, bound to a boolean.
+// This file exists to give the waveform options a consistent toggle control.
+// RELEVANT FILES: app/src/routes/waveform/+page.svelte
+-->
 <script lang="ts">
-	let {
-		label,
-		fontSize = 16,
-		checked = $bindable(false)
-	} = $props<{
+	interface Props {
 		label: string;
 		fontSize?: number;
 		checked?: boolean;
-	}>();
+	}
 
-	const uniqueID = `switch-${Math.floor(Math.random() * 1000)}`;
+	let { label, fontSize = 16, checked = $bindable(false) }: Props = $props();
+
+	// Unique per component instance, so `aria-labelledby` always points to this
+	// switch's own label. Random numbers could collide between two switches.
+	const uniqueID = $props.id();
 </script>
 
 <div class="s s--slider" style="font-size:{fontSize}px">

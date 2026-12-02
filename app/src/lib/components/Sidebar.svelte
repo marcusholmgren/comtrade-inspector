@@ -8,10 +8,12 @@
 	import { analysisResult } from '#lib/store.js';
 	import { page } from '$app/state';
 
-	let { isSidebarOpen, toggleSidebar } = $props<{
+	interface Props {
 		isSidebarOpen: boolean;
 		toggleSidebar: () => void;
-	}>();
+	}
+
+	let { isSidebarOpen, toggleSidebar }: Props = $props();
 
 	function handleLinkClick() {
 		if (window.innerWidth < 768) {
@@ -80,11 +82,5 @@
 				</a>
 			{/if}
 		</nav>
-	</div>
-	<div>
-		<button class="flex w-full items-center gap-3 rounded-md px-3 py-2 hover:bg-[#283039]">
-			<span class="material-symbols-outlined">logout</span>
-			<span>🌳</span>
-		</button>
 	</div>
 </aside>

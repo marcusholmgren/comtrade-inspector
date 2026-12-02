@@ -1,3 +1,8 @@
+/* app/src/app.css */
+/* Global styles: loads Tailwind CSS and its forms and typography plugins. */
+/* This file exists as the single CSS entry point, imported by the root layout. */
+/* RELEVANT FILES: app/src/routes/+layout.svelte, app/vite.config.ts */
+
 @import 'tailwindcss';
 @plugin '@tailwindcss/forms';
 @plugin '@tailwindcss/typography';

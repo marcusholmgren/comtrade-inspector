@@ -1,3 +1,8 @@
+// comtrade_rust/build.rs
+// Build script: stores the current git commit hash in the GIT_HASH variable at compile time.
+// This file exists so the WASM module can log which commit it was built from (see `start` in lib.rs).
+// RELEVANT FILES: comtrade_rust/src/lib.rs, comtrade_rust/Cargo.toml
+
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -71,14 +76,16 @@ fn find_repo_root(start: &Path) -> Option<PathBuf> {
 fn watch_git(git_dir: &Path) {
     println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
 
-    if let Ok(head) = fs::read_to_string(git_dir.join("HEAD")) {
-        if let Some(rest) = head.strip_prefix("ref: ").map(str::trim) {
-            println!("cargo:rerun-if-changed={}", git_dir.join(rest).display());
-            println!(
-                "cargo:rerun-if-changed={}",
-                git_dir.join("packed-refs").display()
-            );
-        }
+    // When HEAD points to a branch ("ref: refs/heads/main"), also rebuild when
+    // that branch moves to a new commit.
+    if let Ok(head) = fs::read_to_string(git_dir.join("HEAD"))
+        && let Some(rest) = head.strip_prefix("ref: ").map(str::trim)
+    {
+        println!("cargo:rerun-if-changed={}", git_dir.join(rest).display());
+        println!(
+            "cargo:rerun-if-changed={}",
+            git_dir.join("packed-refs").display()
+        );
     }
 
     println!("cargo:rerun-if-changed={}", git_dir.join("index").display());
