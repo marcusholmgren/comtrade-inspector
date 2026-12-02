@@ -11,8 +11,9 @@ use wasm_bindgen::prelude::*;
 
 pub const GIT_HASH: &str = env!("GIT_HASH");
 
-/// Number of samples in the sliding RMS window used for voltage sag detection.
-const SAG_WINDOW: usize = 50;
+/// A voltage sag is reported when the one-cycle RMS drops below this
+/// fraction of the nominal (first cycle) RMS.
+const SAG_THRESHOLD: f64 = 0.8;
 
 // NOTE: this module must never panic. On wasm32 a panic is an abort (a trap),
 // not an unwind, so `catch_unwind` cannot catch it. A trap can leave the WASM
@@ -336,49 +337,80 @@ fn trigger_offset_seconds(comtrade: &Comtrade) -> f64 {
         .map_or(0.0, |us| us as f64 / 1_000_000.0)
 }
 
-/// Looks for a voltage sag: the sliding-window RMS dropping below 80% of the
-/// RMS of the first window (taken as the pre-fault, nominal level).
+/// Looks for a voltage sag: the RMS over one power cycle dropping below
+/// `SAG_THRESHOLD` of the RMS of the first full cycle (the pre-fault level).
+///
+/// The window is one cycle in *time* (`period` seconds), not a fixed number
+/// of samples. A window shorter than a cycle gives an RMS that swings with
+/// the phase angle, which looks like a sag on a healthy voltage. Using time
+/// also keeps the window right in multi-rate files.
 ///
 /// Missing samples (NaN) are skipped. Without that, one NaN would make the
 /// running sum NaN forever, and every later sag would be silently missed.
 ///
-/// Returns the index of the sample where the sag was detected.
-fn detect_sag(values: &[f64]) -> Option<usize> {
-    let window = SAG_WINDOW.min(values.len());
+/// Returns the index of the sample where the sag was detected. The sag
+/// started at most one cycle before that sample.
+fn detect_sag(values: &[f64], timestamps: &[f64], period: f64) -> Option<usize> {
+    // A small tolerance, so float rounding cannot add or drop a sample at the
+    // window edge. With it, a uniformly sampled cycle holds exactly N samples.
+    let span = period - 1e-9;
 
-    // Running sum of squares and number of valid (non-NaN) samples in the window.
+    // Running sum of squares and number of valid (non-NaN) samples in the
+    // window. The window holds samples `start..=i`.
     let mut sum_sq = 0.0;
     let mut count = 0usize;
-    for &v in &values[..window] {
-        if !v.is_nan() {
-            sum_sq += v * v;
-            count += 1;
-        }
-    }
-    if count == 0 {
-        return None;
-    }
-    let sag_threshold = (sum_sq / count as f64).sqrt() * 0.8;
+    let mut start = 0usize;
+    let mut threshold = None;
 
-    // Slide the window one sample at a time: add the new sample, drop the oldest.
-    for i in window..values.len() {
-        let (new, old) = (values[i], values[i - window]);
-        if !new.is_nan() {
-            sum_sq += new * new;
+    for (i, (&value, &t)) in values.iter().zip(timestamps).enumerate() {
+        if !value.is_nan() {
+            sum_sq += value * value;
             count += 1;
         }
-        if !old.is_nan() {
-            sum_sq -= old * old;
-            count -= 1; // `old` was counted when it entered the window.
+
+        // Drop the samples that are one full cycle or more older than sample `i`.
+        // `start` never passes `i`, because `t - t` is 0, which is below `span`.
+        while t - timestamps[start] >= span {
+            let old = values[start];
+            if !old.is_nan() {
+                sum_sq -= old * old;
+                count -= 1; // `old` was counted when it entered the window.
+            }
+            start += 1;
         }
         // Floating-point rounding can push the sum slightly below zero.
         sum_sq = sum_sq.max(0.0);
 
-        if count > 0 && (sum_sq / count as f64).sqrt() < sag_threshold {
-            return Some(i);
+        // Until a sample has been dropped, the window is shorter than a cycle.
+        if start == 0 || count == 0 {
+            continue;
+        }
+
+        let rms = (sum_sq / count as f64).sqrt();
+        match threshold {
+            // The first full cycle sets the nominal level.
+            None => threshold = Some(rms * SAG_THRESHOLD),
+            Some(threshold) if rms < threshold => return Some(i),
+            Some(_) => {}
         }
     }
     None
+}
+
+/// Finds the first time a trip channel *changes* from its normal state to
+/// active, at or after time `from`.
+///
+/// The normal state comes from the CFG file, so active-low contacts (normal
+/// state 1) work too. A channel that is already active before `from` does not
+/// count: only a change is a trip.
+fn first_trip(channel: &StatusChannel, timestamps: &[f64], from: f64) -> Option<f64> {
+    let normal = channel.config.normal_status_value;
+    channel
+        .data
+        .windows(2)
+        .zip(timestamps.iter().skip(1))
+        .find(|&(pair, &t)| t >= from && pair[0] == normal && pair[1] != normal)
+        .map(|(_, &t)| t)
 }
 
 /// Builds the result sent to the frontend: channel data, timestamps and
@@ -465,47 +497,64 @@ fn build_info(comtrade: &Comtrade) -> ComtradeInfo {
         ));
     }
 
-    // Detect voltage sag on the first voltage channel that shows one.
-    let mut sag_time = None;
+    // Sag detection needs the line frequency: the RMS window is one cycle long.
+    let period = 1.0 / comtrade.line_frequency;
+    if !(period.is_finite() && period > 0.0) {
+        warnings.push(
+            "The line frequency is not set, so voltage sag detection was skipped.".to_string(),
+        );
+    }
+
+    // Detect a voltage sag on the first voltage channel that shows one.
+    // Voltage channels are found by their unit only. Matching names (e.g. a
+    // "v" in the name) also picked current channels like "Overcurrent".
+    let mut sag = None;
     for ch in &comtrade.analog_channels {
-        let name = ch.config.name.to_lowercase();
-        let units = ch.config.units.to_lowercase();
-        if !(name.contains("v") || units == "v" || units == "kv") {
+        let units = ch.config.units.trim().to_lowercase();
+        if !(period.is_finite() && period > 0.0) || !(units == "v" || units == "kv") {
             continue;
         }
-        if let Some(&t) = detect_sag(&ch.data).and_then(|i| timestamps.get(i)) {
+        if let Some(&detected) = detect_sag(&ch.data, timestamps, period).and_then(|i| timestamps.get(i)) {
             analysis_notes.push(format!(
-                "Possible voltage sag detected on channel '{}' at {:.4} s after recording start.",
-                ch.config.name, t
+                "Possible voltage sag on channel '{}', detected at {:.4} s after recording start \
+                 (one-cycle RMS below {:.0}% of the first cycle). It started up to one cycle \
+                 ({:.1} ms) earlier.",
+                ch.config.name,
+                detected,
+                SAG_THRESHOLD * 100.0,
+                period * 1000.0
             ));
-            sag_time = Some(t);
+            sag = Some(detected);
             break;
         }
     }
 
-    // After a sag, look for the first trip signal (value 1) on a "trip" channel.
-    if let Some(sag_time) = sag_time {
-        let trip_time = comtrade
+    // After a sag, look for the earliest trip on any "trip" channel.
+    if let Some(detected) = sag {
+        // The one-cycle RMS lags the real sag onset by up to one cycle. So the
+        // onset lies between `earliest_onset` and `detected`. Searching from the
+        // earliest onset also catches very fast trips.
+        let earliest_onset = detected - period;
+        let trip = comtrade
             .status_channels
             .iter()
             .filter(|ch| ch.config.name.to_lowercase().contains("trip"))
-            .find_map(|ch| {
-                ch.data
-                    .iter()
-                    .zip(timestamps)
-                    .find(|&(&value, &t)| value == 1 && t > sag_time)
-                    .map(|(_, &t)| t)
-            });
+            .filter_map(|ch| first_trip(ch, timestamps, earliest_onset).map(|t| (ch, t)))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
 
-        match trip_time {
-            Some(trip_time) => {
+        match trip {
+            Some((channel, trip_time)) => {
                 analysis_notes.push(format!(
-                    "Relay trip signal detected at {:.4} s after recording start.",
-                    trip_time
+                    "Relay trip signal '{}' detected at {:.4} s after recording start.",
+                    channel.config.name, trip_time
                 ));
+                // Because the onset is only known within one cycle, the trip
+                // delay is a range, not a single number.
+                let min_delay = (trip_time - detected).max(0.0) * 1000.0;
+                let max_delay = (trip_time - earliest_onset) * 1000.0;
                 analysis_notes.push(format!(
-                    "Trip delay: {:.2} ms. Check if this is within acceptable limits.",
-                    (trip_time - sag_time) * 1000.0
+                    "Trip delay: {:.1} to {:.1} ms after the sag started. Check if this is within acceptable limits.",
+                    min_delay, max_delay
                 ));
             }
             None => warnings.push("No trip signal detected after the voltage sag.".to_string()),
@@ -600,24 +649,136 @@ mod tests {
         assert_eq!(ch.secondary_values[2], None);
     }
 
+    /// One 50 Hz power cycle, in seconds.
+    const PERIOD_50HZ: f64 = 0.02;
+
+    /// Sample times for `n` samples at `rate_hz`.
+    fn times(n: usize, rate_hz: f64) -> Vec<f64> {
+        (0..n).map(|i| i as f64 / rate_hz).collect()
+    }
+
+    /// A 50 Hz sine wave: amplitude 100, dropping to 30 from sample `sag_from` on.
+    fn sine(n: usize, rate_hz: f64, sag_from: usize) -> Vec<f64> {
+        (0..n)
+            .map(|i| {
+                let amplitude = if i >= sag_from { 30.0 } else { 100.0 };
+                amplitude * (2.0 * std::f64::consts::PI * 50.0 * i as f64 / rate_hz).sin()
+            })
+            .collect()
+    }
+
     /// C3: a NaN before the sag must not hide the sag.
     #[test]
     fn sag_is_detected_after_a_missing_sample() {
         let mut values = vec![100.0; 300];
-        values[10] = f64::NAN; // Missing sample in the "nominal" window.
+        values[10] = f64::NAN; // Missing sample in the "nominal" cycle.
         values[60] = f64::NAN; // Missing sample in the sliding part.
         for v in &mut values[150..] {
             *v = 10.0; // Deep sag.
         }
-        let i = detect_sag(&values).expect("sag should be detected");
-        assert!((150..200).contains(&i), "sag detected at {i}");
+        let i = detect_sag(&values, &times(300, 1000.0), PERIOD_50HZ).expect("sag");
+        assert!((150..170).contains(&i), "sag detected at {i}");
     }
 
     #[test]
     fn no_sag_on_steady_signal() {
-        assert_eq!(detect_sag(&[100.0; 300]), None);
-        assert_eq!(detect_sag(&[]), None);
-        assert_eq!(detect_sag(&[f64::NAN; 100]), None);
+        assert_eq!(detect_sag(&[100.0; 300], &times(300, 1000.0), PERIOD_50HZ), None);
+        assert_eq!(detect_sag(&[], &[], PERIOD_50HZ), None);
+        assert_eq!(detect_sag(&[f64::NAN; 100], &times(100, 1000.0), PERIOD_50HZ), None);
+    }
+
+    /// H1: at 10 kHz the old 50-sample window was a quarter cycle. Its RMS
+    /// swings with the phase angle, so a healthy sine looked like a sag.
+    #[test]
+    fn no_false_sag_on_healthy_sine_at_high_sample_rate() {
+        let (n, rate) = (10_000, 10_000.0); // 1 second, 200 samples per cycle.
+        assert_eq!(detect_sag(&sine(n, rate, n), &times(n, rate), PERIOD_50HZ), None);
+    }
+
+    /// H1: a real sag is found within one cycle of its onset, at any sample rate.
+    #[test]
+    fn sag_is_detected_within_one_cycle() {
+        for rate in [1_000.0, 4_000.0, 10_000.0] {
+            let n = (0.3 * rate) as usize;
+            let onset = (0.1 * rate) as usize; // Sag starts at 100 ms.
+            let i = detect_sag(&sine(n, rate, onset), &times(n, rate), PERIOD_50HZ)
+                .expect("sag should be detected");
+            let samples_per_cycle = (rate * PERIOD_50HZ) as usize;
+            assert!(
+                (onset..onset + samples_per_cycle).contains(&i),
+                "{rate} Hz: sag at sample {i}, onset {onset}"
+            );
+        }
+    }
+
+    /// A 1999 ASCII recording at 1 kHz and 50 Hz: a kV channel with a sag from
+    /// 100 ms on, and a TRIP channel with normal state `trip_normal`.
+    /// `trip(i)` gives the TRIP value of sample `i`.
+    fn sag_recording(trip_normal: u8, trip: impl Fn(usize) -> u8) -> Comtrade {
+        let n = 300;
+        let cfg = format!(
+            "STATION,DEV,1999\n2,1A,1D\n\
+             1,VA,A,Bus1,kV,1.0,0.0,0,-32767,32767,1,1,P\n\
+             1,TRIP,,Bus1,{trip_normal}\n50\n1\n1000,{n}\n\
+             01/01/2020,00:00:00.000000\n01/01/2020,00:00:00.100000\nASCII\n1\n"
+        );
+        let values = sine(n, 1000.0, 100);
+        let dat: String = (0..n)
+            .map(|i| format!("{},{},{},{}\n", i + 1, i * 1000, values[i], trip(i)))
+            .collect();
+        parse(&cfg, &dat)
+    }
+
+    /// Reads the "Trip delay: X to Y ms" note.
+    fn trip_delay_range(info: &ComtradeInfo) -> (f64, f64) {
+        let note = info
+            .analysis_notes
+            .iter()
+            .find(|n| n.starts_with("Trip delay:"))
+            .expect("trip delay note");
+        let words: Vec<&str> = note.split_whitespace().collect();
+        (words[2].parse().unwrap(), words[4].parse().unwrap())
+    }
+
+    /// H2: an active-low trip contact (normal state 1) trips when it goes to 0.
+    /// The old code took "value == 1" as a trip, and reported a trip right away.
+    #[test]
+    fn active_low_trip_is_detected_at_the_change() {
+        // TRIP is 1 (normal) until sample 140, then 0: a trip at 140 ms.
+        let info = build_info(&sag_recording(1, |i| u8::from(i < 140)));
+        assert!(
+            info.analysis_notes.iter().any(|n| n.contains("'TRIP' detected at 0.1400 s")),
+            "notes: {:?}",
+            info.analysis_notes
+        );
+        // The sag starts at 100 ms, so the true delay of 40 ms is in the range.
+        let (min, max) = trip_delay_range(&info);
+        assert!(min <= 40.0 && 40.0 <= max, "range {min} to {max}");
+        assert!(max - min <= 20.0 + 1e-9, "range is at most one cycle");
+    }
+
+    /// H2: a trip that is already active before the sag is not a new trip.
+    #[test]
+    fn trip_active_from_the_start_is_not_a_trip() {
+        let info = build_info(&sag_recording(0, |_| 1));
+        assert!(
+            info.warnings.iter().any(|w| w.contains("No trip signal")),
+            "warnings: {:?}",
+            info.warnings
+        );
+    }
+
+    /// H1: channels are picked by unit. Without a line frequency, sag
+    /// detection is skipped with a warning.
+    #[test]
+    fn sag_detection_needs_a_line_frequency() {
+        let mut comtrade = sag_recording(0, |i| u8::from(i >= 140));
+        assert!(build_info(&comtrade).analysis_notes.iter().any(|n| n.contains("voltage sag")));
+
+        comtrade.line_frequency = 0.0;
+        let info = build_info(&comtrade);
+        assert!(info.analysis_notes.is_empty(), "notes: {:?}", info.analysis_notes);
+        assert!(info.warnings.iter().any(|w| w.contains("line frequency is not set")));
     }
 
     /// C1: bad input returns an error instead of panicking.
