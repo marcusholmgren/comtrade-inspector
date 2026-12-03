@@ -766,7 +766,8 @@ mod tests {
         // Nanosecond timestamps in the file are kept for display.
         let info = build_info(ours);
         assert_eq!(info.start_time, "2021-02-17 17:37:12.422969065 UTC+00:00");
-        assert!((info.trigger_timestamp - 1.5).abs() < 1e-9);
+        // Times are absolute, so measure from the first sample (within 1 µs).
+        assert!((info.trigger_timestamp - info.timestamps[0] - 1.5).abs() < 1e-6);
     }
 
     /// A real 2013 ASCII file: the UTC offset (time_code -5h30) is shown, and
@@ -779,7 +780,8 @@ mod tests {
         ));
         assert_eq!(info.start_time, "2011-01-12 05:55:30.750110 UTC-05:30");
         assert_eq!(info.trigger_time, "2011-01-12 05:55:30.782610 UTC-05:30");
-        assert!((info.trigger_timestamp - 0.0325).abs() < 1e-9);
+        // Times are absolute, so measure from the first sample (within 1 µs).
+        assert!((info.trigger_timestamp - info.timestamps[0] - 0.0325).abs() < 1e-6);
         assert_eq!(info.timestamps.len(), 40);
         assert!(info.errors.is_empty(), "errors: {:?}", info.errors);
     }
@@ -794,8 +796,9 @@ mod tests {
         ));
         let expected = [0.0, 0.001, 0.011, 0.021];
         assert_eq!(info.timestamps.len(), expected.len());
+        // Times are absolute: the start time (2020-01-01) plus each offset.
         for (t, e) in info.timestamps.iter().zip(expected) {
-            assert!((t - e).abs() < 1e-12, "{t} != {e}");
+            assert!((t - START_2020 - e).abs() < 1e-6, "{t} != start + {e}");
         }
     }
 
