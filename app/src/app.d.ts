@@ -1,10 +1,7 @@
 // app/src/app.d.ts
-// Declares global type definitions and references for Vite PWA virtual modules.
-// This file exists to enable TypeScript support for window globals and PWA virtual modules.
+// Declares global type definitions for the app.
+// This file exists to enable TypeScript support for the build-time globals defined in vite.config.ts.
 // RELEVANT FILES: app/vite.config.ts, app/src/routes/+layout.svelte
-
-/// <reference types="vite-plugin-pwa/info" />
-/// <reference types="vite-plugin-pwa/client" />
 
 // See https://svelte.dev/docs/kit/types#app.d.ts
 // for information about these interfaces

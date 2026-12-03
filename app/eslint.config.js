@@ -1,3 +1,8 @@
+// app/eslint.config.js
+// ESLint configuration for the app: JS, TypeScript and Svelte rules, with Prettier for formatting.
+// This file exists so `npm run lint` (and CI) catch common mistakes before they ship.
+// RELEVANT FILES: app/package.json, app/.prettierrc, .github/workflows/deploy.yml
+
 import prettier from 'eslint-config-prettier';
 import { includeIgnoreFile } from '@eslint/compat';
 import js from '@eslint/js';
@@ -5,7 +10,9 @@ import svelte from 'eslint-plugin-svelte';
 import globals from 'globals';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript-eslint';
-import svelteConfig from './svelte.config.js';
+import { loadConfig } from '@sveltejs/load-config';
+
+const svelteConfig = (await loadConfig('./', { traverse: false }))?.config;
 
 const gitignorePath = fileURLToPath(new URL('./.gitignore', import.meta.url));
 

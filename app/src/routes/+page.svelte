@@ -9,15 +9,15 @@
 	import { goto } from '$app/navigation';
 	import { asset, resolve } from '$app/paths';
 	import init, { parse_comtrade } from 'comtrade_rust';
-	import Upload from '$lib/components/Upload.svelte';
-	import { analysisResult } from '$lib/store';
+	import Upload, { type AnalyseResult } from '#lib/components/Upload.svelte';
+	import { analysisResult } from '#lib/store.js';
 
 	let initialized = $state(false);
 	let error = $state<string | null>(null);
 
 	onMount(async () => {
 		try {
-			await init({ module_or_path: asset('/comtrade_rust_bg.wasm') });
+			await init({ module_or_path: asset('comtrade_rust_bg.wasm') });
 			initialized = true;
 		} catch (err) {
 			console.error('Failed to initialize WASM:', err);
@@ -25,22 +25,15 @@
 		}
 	});
 
-	function handleAnalyse(
-		event: CustomEvent<{
-			data: unknown;
-			cfgFileName?: string;
-			datFileName?: string;
-			cffFileName?: string;
-		}>
-	) {
+	function handleAnalyse(detail: AnalyseResult) {
 		const result = {
-			...(event.detail.data as object),
-			cfgFileName: event.detail.cfgFileName,
-			datFileName: event.detail.datFileName,
-			cffFileName: event.detail.cffFileName
+			...(detail.data as object),
+			cfgFileName: detail.cfgFileName,
+			datFileName: detail.datFileName,
+			cffFileName: detail.cffFileName
 		};
 		analysisResult.set(result);
-		goto(resolve('/info'));
+		goto(resolve('info'));
 	}
 </script>
 
@@ -51,7 +44,7 @@
 			<p>{error}</p>
 		</div>
 	{:else if initialized}
-		<Upload {parse_comtrade} on:analyse={handleAnalyse} />
+		<Upload {parse_comtrade} onanalyse={handleAnalyse} />
 	{:else}
 		<p>Loading WASM module...</p>
 	{/if}

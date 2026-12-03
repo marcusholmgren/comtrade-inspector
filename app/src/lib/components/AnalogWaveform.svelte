@@ -9,12 +9,16 @@
 	import 'uplot/dist/uPlot.min.css';
 	import type uPlot from 'uplot';
 
-	let { timestamps, series, title, trigger_timestamp } = $props<{
-		timestamps: number[];
-		series: { name: string; values: number[]; color: string }[];
+	interface Props {
+		// Absolute sample times, as Unix seconds. uPlot accepts typed arrays directly.
+		timestamps: number[] | Float64Array;
+		// `null` marks a missing sample. uPlot draws it as a gap in the line.
+		series: { name: string; values: (number | null)[]; color: string }[];
 		title: string;
 		trigger_timestamp: number;
-	}>();
+	}
+
+	let { timestamps, series, title, trigger_timestamp }: Props = $props();
 
 	let chartContainer: HTMLDivElement;
 	let plot: uPlot | null = null;
@@ -25,13 +29,14 @@
 			plot.destroy();
 		}
 		if (chartContainer && uPlotClass) {
+			const UPlot = uPlotClass;
 			const data = [
 				timestamps,
-				...series.map((s: { name: string; values: number[]; color: string }) => s.values)
+				...series.map((s: { name: string; values: (number | null)[]; color: string }) => s.values)
 			];
 			const uPlotSeries: uPlot.Series[] = [
 				{},
-				...series.map((s: { name: string; values: number[]; color: string }) => ({
+				...series.map((s: { name: string; values: (number | null)[]; color: string }) => ({
 					label: s.name,
 					stroke: s.color,
 					width: 2
@@ -42,7 +47,11 @@
 				width: chartContainer ? chartContainer.clientWidth : 0,
 				height: 400,
 				series: uPlotSeries,
-				axes: [{ label: 'Time (s)' }, { label: 'Value' }],
+				// Timestamps are absolute Unix seconds, shown as clock time. COMTRADE
+				// times have no time zone and are read as UTC in Rust, so they are shown
+				// in UTC too. Otherwise uPlot would shift them to the viewer's time zone.
+				tzDate: (ts) => UPlot.tzDate(new Date(ts * 1000), 'Etc/UTC'),
+				axes: [{ label: 'Recording time (UTC)' }, { label: 'Value' }],
 				hooks: {
 					draw: [
 						(u) => {

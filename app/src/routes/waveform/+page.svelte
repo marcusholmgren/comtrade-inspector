@@ -2,24 +2,23 @@
 // app/src/routes/waveform/+page.svelte
 // This file contains the waveform page of the application.
 // This file exists to display the waveform plots of the analog channels.
-// RELEVANT FILES: app/src/lib/components/AnalogWaveform.svelte, app/src/lib/store.ts
+// RELEVANT FILES: app/src/lib/components/AnalogWaveform.svelte, app/src/lib/store.ts, app/src/lib/scaling.ts
 -->
 <script lang="ts">
-	import { analysisResult } from '$lib/store';
+	import { analysisResult } from '#lib/store.js';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import AnalogWaveform from '$lib/components/AnalogWaveform.svelte';
-	import Switch from '$lib/components/Switch.svelte';
+	import AnalogWaveform from '#lib/components/AnalogWaveform.svelte';
+	import Switch from '#lib/components/Switch.svelte';
+	import { plotValues, scaleFactor, skewTimestamps, type PlottingScale } from '#lib/scaling.js';
 
 	interface Channel {
 		index: number;
 		name: string;
 		units: string;
-		values: number[];
-		primary_values: number[];
-		secondary_values: number[];
-		skew_timestamps: number[];
+		// Raw channel values. NaN marks a missing sample.
+		values: Float64Array;
 		scaling_mode: string;
 		skew: number;
 		primary_factor: number;
@@ -30,21 +29,27 @@
 	interface Result {
 		analog_channels: Channel[];
 		digital_channels: { index: number }[];
-		timestamps: number[];
+		// Absolute sample times, as Unix seconds (recorder clock, read as UTC).
+		timestamps: Float64Array;
+		// Absolute trigger time, as Unix seconds.
 		trigger_timestamp: number;
 	}
 
-	let result = $state<Result | null>(null);
+	// `$state.raw`: the result is only ever replaced as a whole, so Svelte
+	// does not need to wrap every channel in a reactive proxy.
+	let result = $state.raw<Result | null>(null);
+
+	// Channels are identified by their *position* in `analog_channels`, not by
+	// `channel.index`. A malformed file can repeat an index, and duplicate keys
+	// crash Svelte's {#each} blocks.
 	let selectedChannels = $state<number[]>([]);
 	let combineChannels = $state(false);
 	let applySkew = $state(false);
-	let plottingScale = $state<'standard' | 'primary' | 'secondary'>('standard');
+	let plottingScale = $state<PlottingScale>('standard');
 
-	const getChannelValues = (channel: Channel, scale: 'standard' | 'primary' | 'secondary') => {
-		if (scale === 'primary') return channel.primary_values;
-		if (scale === 'secondary') return channel.secondary_values;
-		return channel.values;
-	};
+	/** Scaled values of one channel, with gaps (null) for missing samples. */
+	const channelValues = (channel: Channel) =>
+		plotValues(channel.values, scaleFactor(channel, plottingScale));
 
 	const colors = [
 		'#e6194b',
@@ -70,37 +75,39 @@
 	];
 
 	const combinedSeries = $derived(
-		selectedChannels.map((channelIndex) => {
-			const channel = result!.analog_channels.find((c: Channel) => c.index === channelIndex)!;
-			return {
-				name: channel.name,
-				values: getChannelValues(channel, plottingScale),
-				color: colors[channelIndex % colors.length]
-			};
-		})
+		result && combineChannels
+			? selectedChannels.map((position) => {
+					const channel = result!.analog_channels[position];
+					return {
+						name: channel.name,
+						values: channelValues(channel),
+						color: colors[position % colors.length]
+					};
+				})
+			: []
 	);
 
 	const shouldGroup = $derived(
 		result && (result.analog_channels?.length ?? 0) + (result.digital_channels?.length ?? 0) > 5
 	);
 
+	// Channel positions grouped by unit.
 	const groupedChannels = $derived.by(() => {
 		if (!result || !result.analog_channels) return {};
-		const groups: Record<string, Channel[]> = {};
-		for (const channel of result.analog_channels) {
+		const groups: Record<string, number[]> = {};
+		result.analog_channels.forEach((channel, position) => {
 			const unit = channel.units ? channel.units.trim() || 'No Unit' : 'No Unit';
 			if (!groups[unit]) {
 				groups[unit] = [];
 			}
-			groups[unit].push(channel);
-		}
+			groups[unit].push(position);
+		});
 		return groups;
 	});
 
 	onMount(() => {
 		const unsubscribe = analysisResult.subscribe((value) => {
 			if (value) {
-				console.log(value);
 				result = value as Result;
 			} else {
 				goto(resolve('/'));
@@ -110,40 +117,37 @@
 		return () => unsubscribe();
 	});
 
-	function toggleChannel(channelIndex: number) {
-		if (selectedChannels.includes(channelIndex)) {
-			selectedChannels = selectedChannels.filter((i) => i !== channelIndex);
+	function toggleChannel(position: number) {
+		if (selectedChannels.includes(position)) {
+			selectedChannels = selectedChannels.filter((p) => p !== position);
 		} else {
-			selectedChannels = [...selectedChannels, channelIndex];
+			selectedChannels = [...selectedChannels, position];
 		}
 	}
 
 	function toggleGroup(unit: string, isChecked: boolean) {
-		const channels = groupedChannels[unit];
-		if (!channels) return;
+		const positions = groupedChannels[unit];
+		if (!positions) return;
 
-		const channelIndices = channels.map((c: Channel) => c.index);
 		if (isChecked) {
-			const toAdd = channelIndices.filter((i: number) => !selectedChannels.includes(i));
+			const toAdd = positions.filter((p) => !selectedChannels.includes(p));
 			selectedChannels = [...selectedChannels, ...toAdd];
 		} else {
-			selectedChannels = selectedChannels.filter((i) => !channelIndices.includes(i));
+			selectedChannels = selectedChannels.filter((p) => !positions.includes(p));
 		}
 	}
 
 	function isGroupSelected(unit: string) {
-		const channels = groupedChannels[unit];
-		if (!channels || channels.length === 0) return false;
-		return channels.every((c: Channel) => selectedChannels.includes(c.index));
+		const positions = groupedChannels[unit];
+		if (!positions || positions.length === 0) return false;
+		return positions.every((p) => selectedChannels.includes(p));
 	}
 
 	function isGroupIndeterminate(unit: string) {
-		const channels = groupedChannels[unit];
-		if (!channels || channels.length === 0) return false;
-		const selectedCount = channels.filter((c: Channel) =>
-			selectedChannels.includes(c.index)
-		).length;
-		return selectedCount > 0 && selectedCount < channels.length;
+		const positions = groupedChannels[unit];
+		if (!positions || positions.length === 0) return false;
+		const selectedCount = positions.filter((p) => selectedChannels.includes(p)).length;
+		return selectedCount > 0 && selectedCount < positions.length;
 	}
 </script>
 
@@ -159,7 +163,7 @@
 			<h3 class="text-xl font-semibold">Select Channels</h3>
 
 			{#if shouldGroup}
-				{#each Object.entries(groupedChannels) as [unit, channels] (unit)}
+				{#each Object.entries(groupedChannels) as [unit, positions] (unit)}
 					<div class="mt-6">
 						<div class="flex items-center space-x-2">
 							<input
@@ -172,14 +176,14 @@
 							<h4 class="text-lg font-bold">{unit}</h4>
 						</div>
 						<div class="mt-2 ml-4 grid grid-cols-2 gap-4 md:grid-cols-4 lg:grid-cols-6">
-							{#each channels as channel (channel.index)}
+							{#each positions as position (position)}
 								<label class="flex items-center space-x-2">
 									<input
 										type="checkbox"
-										checked={selectedChannels.includes(channel.index)}
-										onchange={() => toggleChannel(channel.index)}
+										checked={selectedChannels.includes(position)}
+										onchange={() => toggleChannel(position)}
 									/>
-									<span>{channel.name}</span>
+									<span>{result.analog_channels[position].name}</span>
 								</label>
 							{/each}
 						</div>
@@ -187,12 +191,12 @@
 				{/each}
 			{:else}
 				<div class="mt-4 grid grid-cols-2 gap-4 md:grid-cols-4 lg:grid-cols-6">
-					{#each result.analog_channels as channel (channel.index)}
+					{#each result.analog_channels as channel, position (position)}
 						<label class="flex items-center space-x-2">
 							<input
 								type="checkbox"
-								checked={selectedChannels.includes(channel.index)}
-								onchange={() => toggleChannel(channel.index)}
+								checked={selectedChannels.includes(position)}
+								onchange={() => toggleChannel(position)}
 							/>
 							<span>{channel.name}</span>
 						</label>
@@ -204,9 +208,9 @@
 				class="mt-6 flex flex-wrap gap-x-8 gap-y-4 rounded-lg border border-gray-700/50 bg-gray-800/40 p-4"
 			>
 				<div>
-					<label for="scale-select" class="block text-sm font-semibold text-gray-300"
-						>Plotting Scale</label
-					>
+					<label for="scale-select" class="block text-sm font-semibold text-gray-300">
+						Plotting Scale
+					</label>
 					<select
 						id="scale-select"
 						bind:value={plottingScale}
@@ -239,8 +243,8 @@
 					/>
 				</div>
 			{:else}
-				{#each selectedChannels as channelIndex (channelIndex)}
-					{@const channel = result.analog_channels.find((c: Channel) => c.index === channelIndex)}
+				{#each selectedChannels as position (position)}
+					{@const channel = result.analog_channels[position]}
 					{#if channel}
 						<div>
 							<h3 class="text-lg font-semibold">{channel.name}</h3>
@@ -253,13 +257,13 @@
 							<div class="mt-4 rounded-lg bg-gray-800 p-4">
 								<AnalogWaveform
 									timestamps={applySkew
-										? channel.skew_timestamps || result.timestamps
+										? skewTimestamps(result.timestamps, channel.skew)
 										: result.timestamps}
 									series={[
 										{
 											name: channel.name,
-											values: getChannelValues(channel, plottingScale),
-											color: colors[channelIndex % colors.length]
+											values: channelValues(channel),
+											color: colors[position % colors.length]
 										}
 									]}
 									title={channel.name}

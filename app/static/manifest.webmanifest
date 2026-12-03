@@ -1,0 +1,23 @@
+{
+	"name": "COMTRADE inspector",
+	"short_name": "COMTRADE inspector",
+	"description": "Common Format for Transient Data Exchange (COMTRADE) data analysis tools",
+	"theme_color": "#111418",
+	"background_color": "#111418",
+	"display": "standalone",
+	"start_url": "./",
+	"scope": "./",
+	"icons": [
+		{ "src": "favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+		{ "src": "favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+	],
+	"screenshots": [
+		{
+			"src": "comtrade-inspector.jpg",
+			"sizes": "1080x720",
+			"type": "image/jpeg",
+			"form_factor": "wide",
+			"label": "COMTRADE Inspector Dashboard"
+		}
+	]
+}

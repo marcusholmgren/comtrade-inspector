@@ -1,14 +1,16 @@
 # .github/workflows/deploy.yml
-# This file configures the GitHub Actions CI/CD pipeline to build and deploy the COMTRADE inspector Svelte SPA to GitHub Pages.
-# This file exists to automate continuous integration and deployment of the application.
-# RELEVANT FILES: app/package.json, comtrade_rust/Cargo.toml
+# This file configures CI: it checks and tests the Rust crate and the Svelte app, then builds and deploys the app to GitHub Pages.
+# This file exists so nothing reaches GitHub Pages unless the formatting, lint, type and test checks all pass.
+# RELEVANT FILES: app/package.json, comtrade_rust/Cargo.toml, app/vite.config.ts
 
-name: Deploy to GitHub Pages
+name: CI and deploy to GitHub Pages
 
 on:
   push:
     branches:
       - main
+  # Pull requests run the checks and tests, but never deploy.
+  pull_request:
 
 permissions:
   contents: read
@@ -34,6 +36,9 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
 
       - name: Install wasm-pack
         uses: jetli/wasm-pack-action@v0.4.0
@@ -58,15 +63,55 @@ jobs:
           path: comtrade_rust/target
           key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: "Build Wasm package"
-        run: wasm-pack build --target web
+      # --- Rust checks. `--locked` fails the build if Cargo.lock is out of date,
+      # instead of silently resolving other dependency versions.
+
+      - name: Check Rust formatting
+        run: cargo fmt --check
         working-directory: ./comtrade_rust
+
+      - name: Lint Rust (native and WebAssembly)
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+        working-directory: ./comtrade_rust
+
+      - name: Test Rust
+        run: cargo test --locked
+        working-directory: ./comtrade_rust
+
+      # The app depends on the WASM package (file:../comtrade_rust/pkg), so it is
+      # built before `npm ci`. Arguments after `--` go to `cargo build`.
+      - name: Build Wasm package
+        run: wasm-pack build --target web -- --locked
+        working-directory: ./comtrade_rust
+
+      # --- App checks.
 
       - name: Install dependencies
         run: npm ci
         working-directory: ./app
 
+      - name: Install Playwright browser (for the browser tests)
+        run: npx playwright install --with-deps chromium
+        working-directory: ./app
+
+      - name: Lint app (Prettier and ESLint)
+        run: npm run lint
+        working-directory: ./app
+
+      - name: Type-check app
+        run: npm run check
+        working-directory: ./app
+
+      - name: Test app
+        run: npm test
+        working-directory: ./app
+
+      # --- Build and deploy: only for pushes to main, after every check passed.
+
       - name: Build application for GitHub Pages
+        if: github.event_name == 'push'
         env:
           # This will be used to set the base path in vite.config.ts
           # The value is the repository name, which is needed for GitHub Pages
@@ -75,13 +120,16 @@ jobs:
         working-directory: ./app
 
       - name: Setup Pages
+        if: github.event_name == 'push'
         uses: actions/configure-pages@v5
 
       - name: Upload artifact
+        if: github.event_name == 'push'
         uses: actions/upload-pages-artifact@v3
         with:
           path: app/build
 
       - name: Deploy to GitHub Pages
+        if: github.event_name == 'push'
         id: deployment
         uses: actions/deploy-pages@v4

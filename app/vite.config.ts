@@ -1,15 +1,16 @@
 // app/vite.config.ts
-// Configures Vite, Vitest, and SvelteKitPWA plugin for the application.
-// This file exists to define the build options, test suites, and PWA setup.
-// RELEVANT FILES: app/svelte.config.js, app/package.json, app/src/app.d.ts
+// Configures Vite, Vitest and SvelteKit for the application.
+// This file exists to define the build options, adapter settings, base path and test suites.
+// RELEVANT FILES: app/package.json, app/src/service-worker/index.ts, app/static/manifest.webmanifest
 
+import adapter from '@sveltejs/adapter-static';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import tailwindcss from '@tailwindcss/vite';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vitest/config';
 import { execSync } from 'child_process';
 import { readFileSync } from 'fs';
 import { playwright } from '@vitest/browser-playwright';
-import { SvelteKitPWA } from '@vite-pwa/sveltekit';
 
 const getGitHash = () => {
 	try {
@@ -28,7 +29,11 @@ const getVersion = () => {
 	}
 };
 
-const base = process.env.BASE_URL || '';
+/** The base path for SvelteKit: '' for the root, otherwise '/something' (no trailing slash). */
+const basePath = (value: string | undefined): '' | `/${string}` => {
+	const trimmed = (value ?? '').replace(/\/+$/, '');
+	return trimmed.startsWith('/') ? (trimmed as `/${string}`) : '';
+};
 
 export default defineConfig({
 	define: {
@@ -37,51 +42,27 @@ export default defineConfig({
 	},
 	plugins: [
 		tailwindcss(),
-		sveltekit(),
-		SvelteKitPWA({
-			registerType: 'autoUpdate',
-			manifest: {
-				name: 'COMTRADE inspector',
-				short_name: 'COMTRADE inspector',
-				description: 'Common Format for Transient Data Exchange (COMTRADE) data analysis tools',
-				theme_color: '#111418',
-				background_color: '#111418',
-				display: 'standalone',
-				start_url: base ? `${base}/` : '/',
-				scope: base ? `${base}/` : '/',
-				icons: [
-					{
-						src: base ? `${base}/favicon.svg` : '/favicon.svg',
-						sizes: 'any',
-						type: 'image/svg+xml',
-						purpose: 'any'
-					},
-					{
-						src: base ? `${base}/favicon.svg` : '/favicon.svg',
-						sizes: 'any',
-						type: 'image/svg+xml',
-						purpose: 'maskable'
-					}
-				],
-				screenshots: [
-					{
-						src: base ? `${base}/comtrade-inspector.jpg` : '/comtrade-inspector.jpg',
-						sizes: '1080x720',
-						type: 'image/jpeg',
-						form_factor: 'wide',
-						label: 'COMTRADE Inspector Dashboard'
-					}
-				]
-			},
-			workbox: {
-				globPatterns: ['**/*.{js,css,html,ico,png,svg,wasm,webmanifest}'],
-				additionalManifestEntries: [
-					{
-						url: base ? `${base}/index.html` : '/index.html',
-						revision: getGitHash()
-					}
-				]
+		sveltekit({
+			// Consult https://svelte.dev/docs/kit/integrations
+			// for more information about preprocessors
+			preprocess: vitePreprocess(),
+
+			// adapter-auto only supports some environments, see https://svelte.dev/docs/kit/adapter-auto for a list.
+			// If your environment is not supported, or you settled on a specific environment, switch out the adapter.
+			// See https://svelte.dev/docs/kit/adapters for more information about adapters.
+			adapter: adapter({
+				pages: 'build',
+				assets: 'build',
+				fallback: 'index.html',
+				precompress: false
+			}),
+
+			paths: {
+				// GitHub Pages serves the app under /<repository name>, set by CI in BASE_URL.
+				// SvelteKit only accepts '' or a path starting with '/'.
+				base: basePath(process.env.BASE_URL)
 			}
+			// The service worker in src/service-worker/ is registered automatically by SvelteKit.
 		})
 	],
 	server: {
