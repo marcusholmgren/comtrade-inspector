@@ -16,9 +16,10 @@
 		index: number;
 		name: string;
 		units: string;
-		values: number[];
-		primary_values: number[];
-		secondary_values: number[];
+		// `null` marks a missing sample (shown as a gap in the plot).
+		values: (number | null)[];
+		primary_values: (number | null)[];
+		secondary_values: (number | null)[];
 		skew_timestamps: number[];
 		scaling_mode: string;
 		skew: number;
@@ -30,7 +31,9 @@
 	interface Result {
 		analog_channels: Channel[];
 		digital_channels: { index: number }[];
+		// Absolute sample times, as Unix seconds (recorder clock, read as UTC).
 		timestamps: number[];
+		// Absolute trigger time, as Unix seconds.
 		trigger_timestamp: number;
 	}
 

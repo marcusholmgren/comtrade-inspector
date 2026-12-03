@@ -1,17 +1,22 @@
 // comtrade_rust/src/lib.rs
 // This file is the main entry point for the Rust code that is compiled to WebAssembly.
 // This file exists to parse COMTRADE files and return the information to the Svelte frontend.
-// RELEVANT FILES: app/src/routes/info/+page.svelte
+// RELEVANT FILES: app/src/routes/info/+page.svelte, app/src/routes/waveform/+page.svelte, app/src/lib/components/AnalogWaveform.svelte
 
-use comtrade::{ComtradeParserBuilder, DataFormat, StatusChannel};
-use encoding_rs;
+use comtrade::{Comtrade, ComtradeParserBuilder, DataFormat, StatusChannel};
+use encoding_rs::Encoding;
 use regex::bytes::Regex as BytesRegex;
 use serde::Serialize;
-use std::panic;
 use wasm_bindgen::prelude::*;
 
 pub const GIT_HASH: &str = env!("GIT_HASH");
 
+/// Number of samples in the sliding RMS window used for voltage sag detection.
+const SAG_WINDOW: usize = 50;
+
+// NOTE: this module must never panic. On wasm32 a panic is an abort (a trap),
+// not an unwind, so `catch_unwind` cannot catch it. A trap can leave the WASM
+// module broken until the page is reloaded. Every failure is returned as an `Err`.
 #[derive(Debug, thiserror::Error)]
 pub enum WasmComtradeError {
     #[error("Parse error: {0}")]
@@ -20,8 +25,6 @@ pub enum WasmComtradeError {
     InvalidFileCombination(String),
     #[error("Serialization error: {0}")]
     SerializationError(String),
-    #[error("Internal panic: {0}")]
-    PanicError(String),
 }
 
 impl From<WasmComtradeError> for JsValue {
@@ -39,6 +42,13 @@ fn data_format_to_str(format: &DataFormat) -> &'static str {
         DataFormat::Binary32 => "BINARY32",
         DataFormat::Float32 => "FLOAT32",
     }
+}
+
+/// The comtrade library marks a missing sample as `f64::NAN`.
+/// We turn it into `None`, which becomes `null` in JavaScript.
+/// uPlot draws `null` as a gap, so the engineer can see where data is missing.
+fn nan_to_none(value: f64) -> Option<f64> {
+    if value.is_nan() { None } else { Some(value) }
 }
 
 /// Represents a single analog channel from a COMTRADE file, formatted for serialization.
@@ -62,12 +72,12 @@ pub struct SerializableAnalogChannel {
     pub phase: String,
     /// The component of the power system circuit being monitored.
     pub circuit_component_being_monitored: String,
-    /// The waveform data for this channel.
-    pub values: Vec<f64>,
-    /// The primary scaled waveform data for this channel.
-    pub primary_values: Vec<f64>,
-    /// The secondary scaled waveform data for this channel.
-    pub secondary_values: Vec<f64>,
+    /// The waveform data for this channel. `None` (null in JS) marks a missing sample.
+    pub values: Vec<Option<f64>>,
+    /// The primary scaled waveform data. `None` (null in JS) marks a missing sample.
+    pub primary_values: Vec<Option<f64>>,
+    /// The secondary scaled waveform data. `None` (null in JS) marks a missing sample.
+    pub secondary_values: Vec<Option<f64>>,
     /// The scaling mode (e.g., "Primary", "Secondary").
     pub scaling_mode: String,
     /// The primary factor.
@@ -76,7 +86,7 @@ pub struct SerializableAnalogChannel {
     pub secondary_factor: f64,
     /// The skew offset in microseconds.
     pub skew: f64,
-    /// The absolute skew-adjusted timestamps for this channel.
+    /// Skew-adjusted absolute sample times for this channel (see `ComtradeInfo::timestamps`).
     pub skew_timestamps: Vec<f64>,
 }
 
@@ -132,9 +142,11 @@ pub struct ComtradeInfo {
     /// contains basic metadata (index, name, initial value).
     pub digital_channels: Vec<SerializableDigitalChannel>,
 
-    /// Absolute timestamps for every sample expressed as Unix seconds (floating
-    /// point). The length of this vector matches the number of samples in the
-    /// recording and aligns with the per-channel sample arrays.
+    /// Absolute time of every sample, as Unix seconds with microsecond
+    /// precision, so the graphs show the recording's own clock time. Built from
+    /// the start time plus the library's sample times, which come from the
+    /// sampling rates, or from the DAT file timestamps when there is no fixed
+    /// sampling rate. Aligns with the per-channel sample arrays.
     pub timestamps: Vec<f64>,
 
     /// Non-fatal warnings encountered during parsing or analysis. These are
@@ -155,9 +167,7 @@ pub struct ComtradeInfo {
     /// noteworthy events in the recording.
     pub analysis_notes: Vec<String>,
 
-    /// Numeric trigger timestamp as Unix seconds (floating point). This is
-    /// provided as a machine-friendly numeric value useful for programmatic
-    /// timing calculations and alignment.
+    /// Absolute trigger time as Unix seconds, on the same time axis as `timestamps`.
     pub trigger_timestamp: f64,
 }
 
@@ -171,7 +181,7 @@ pub struct ComtradeInfo {
 /// * `dat_file` - An optional byte array of the .dat file content.
 /// * `cff_file` - An optional byte array of the .cff file content.
 /// * `encoding_label` - An optional string label for the text encoding of the CFG file (e.g., "utf-8", "latin1").
-///                      Defaults to UTF-8 if not provided. This is ignored for CFF files.
+///   Defaults to UTF-8 if not provided.
 ///
 /// # Returns
 ///
@@ -185,314 +195,337 @@ pub fn parse_comtrade(
 ) -> Result<JsValue, WasmComtradeError> {
     let encoding = encoding_label
         .as_deref()
-        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .and_then(|label| Encoding::for_label(label.as_bytes()))
         .unwrap_or(encoding_rs::UTF_8);
 
-    let result = panic::catch_unwind(move || {
-        if let Some(cff_data) = cff_file {
-            // CFF files can contain binary data (DAT part), so we split it into components first.
-            // Some parsers fail if they try to read the entire file as UTF-8.
-            let re =
-                BytesRegex::new(r"(?im-u)^---\s*file type:\s*(?P<file_type>[a-z]+).*?---").unwrap();
+    let comtrade = parse_files(cfg_file, dat_file, cff_file, encoding)?;
+    let info = build_info(&comtrade);
 
-            let mut cfg_raw = None;
-            let mut dat_raw = None;
-            let mut hdr_raw = None;
-            let mut inf_raw = None;
+    // Serialize `None` as `null` (the default is `undefined`), so missing
+    // samples are explicit gaps in the JS arrays.
+    let serializer = serde_wasm_bindgen::Serializer::new().serialize_missing_as_null(true);
+    info.serialize(&serializer)
+        .map_err(|e| WasmComtradeError::SerializationError(e.to_string()))
+}
 
-            let matches: Vec<_> = re.find_iter(&cff_data).collect();
-            for i in 0..matches.len() {
-                let m = matches[i];
-                let header = &cff_data[m.start()..m.end()];
-                let caps = re.captures(header).unwrap();
-                let file_type = std::str::from_utf8(&caps["file_type"])
-                    .unwrap()
-                    .to_lowercase();
+/// The raw sections of a CFF file. Each slice starts on the line after its header.
+#[derive(Default)]
+struct CffSections<'a> {
+    cfg: Option<&'a [u8]>,
+    dat: Option<&'a [u8]>,
+    hdr: Option<&'a [u8]>,
+    inf: Option<&'a [u8]>,
+}
 
-                let next_start = if i + 1 < matches.len() {
-                    matches[i + 1].start()
-                } else {
-                    cff_data.len()
-                };
+/// Splits a CFF file into its CFG, DAT, HDR and INF sections.
+/// We split on bytes (not text), because the DAT section can be binary.
+fn split_cff(data: &[u8]) -> CffSections<'_> {
+    // Matches headers like "--- file type: DAT FLOAT32: 4214 ---".
+    // The regex is a constant and known to be valid, so `unwrap` cannot fail here.
+    let re = BytesRegex::new(r"(?im-u)^---\s*file type:\s*(?P<file_type>[a-z]+).*?---").unwrap();
 
-                let content = &cff_data[m.end()..next_start];
+    let mut sections = CffSections::default();
+    let matches: Vec<_> = re.find_iter(data).collect();
+    for (i, m) in matches.iter().enumerate() {
+        let header = &data[m.start()..m.end()];
+        // `header` was matched by `re`, so it always has captures.
+        let caps = re.captures(header).unwrap();
+        let file_type = String::from_utf8_lossy(&caps["file_type"]).to_lowercase();
 
-                match file_type.as_str() {
-                    "cfg" => cfg_raw = Some(content),
-                    "dat" => dat_raw = Some(content),
-                    "hdr" => hdr_raw = Some(content),
-                    "inf" => inf_raw = Some(content),
-                    _ => {}
-                }
+        // A section runs until the next header, or to the end of the file.
+        let next_start = matches.get(i + 1).map_or(data.len(), |next| next.start());
+        let rest = &data[m.end()..next_start];
+
+        // Skip the line ending of the header line itself. This matters for
+        // binary DAT data: 1-2 extra bytes at the start would shift every
+        // record, and all values would be garbage.
+        let content = rest
+            .strip_prefix(b"\r\n")
+            .or_else(|| rest.strip_prefix(b"\n"))
+            .unwrap_or(rest);
+
+        match file_type.as_str() {
+            "cfg" => sections.cfg = Some(content),
+            "dat" => sections.dat = Some(content),
+            "hdr" => sections.hdr = Some(content),
+            "inf" => sections.inf = Some(content),
+            _ => {}
+        }
+    }
+    sections
+}
+
+/// Turns the uploaded file bytes into a parsed `Comtrade` struct.
+/// Accepts either a CFF file, or a CFG and DAT pair. Never panics.
+fn parse_files(
+    cfg_file: Option<Box<[u8]>>,
+    dat_file: Option<Box<[u8]>>,
+    cff_file: Option<Box<[u8]>>,
+    encoding: &'static Encoding,
+) -> Result<Comtrade, WasmComtradeError> {
+    let result = if let Some(cff_data) = cff_file {
+        // CFF files can contain binary data (DAT part), so we split it into components first.
+        // Only the text sections are decoded with the chosen encoding.
+        let CffSections {
+            cfg: cfg_raw,
+            dat: dat_raw,
+            hdr: hdr_raw,
+            inf: inf_raw,
+        } = split_cff(&cff_data);
+
+        let Some(cfg_bytes) = cfg_raw else {
+            return Err(WasmComtradeError::InvalidFileCombination(
+                "No CFG section found in CFF file.".to_string(),
+            ));
+        };
+
+        let cfg = {
+            let s = encoding.decode(cfg_bytes).0;
+            let mut lines: Vec<_> = s.lines().filter(|l| !l.trim().is_empty()).collect();
+            lines.push(""); // Add trailing blank line
+            lines.join("\r\n")
+        };
+
+        let mut builder =
+            ComtradeParserBuilder::new().cfg_file(std::io::Cursor::new(cfg.into_bytes()));
+
+        if let Some(dat_bytes) = dat_raw {
+            builder = builder.dat_file(std::io::Cursor::new(dat_bytes.to_vec()));
+        }
+        if let Some(hdr) = hdr_raw {
+            let hdr = encoding.decode(hdr).0.into_owned();
+            builder = builder.hdr_file(std::io::Cursor::new(hdr.into_bytes()));
+        }
+        if let Some(inf) = inf_raw {
+            let inf = encoding.decode(inf).0.into_owned();
+            builder = builder.inf_file(std::io::Cursor::new(inf.into_bytes()));
+        }
+
+        builder.build().parse()
+    } else if let (Some(cfg_data), Some(dat_data)) = (cfg_file, dat_file) {
+        let (decoded_cfg, _, _) = encoding.decode(&cfg_data);
+        let cfg_reader = std::io::Cursor::new(decoded_cfg.into_owned().into_bytes());
+        let dat_reader = std::io::Cursor::new(dat_data.into_vec()); // DAT file is binary
+        ComtradeParserBuilder::new()
+            .cfg_file(cfg_reader)
+            .dat_file(dat_reader)
+            .build()
+            .parse()
+    } else {
+        return Err(WasmComtradeError::InvalidFileCombination(
+            "either a CFF file, or both a CFG and a DAT file must be provided.".to_string(),
+        ));
+    };
+
+    result.map_err(|e| WasmComtradeError::ParseError(format!("{:?}", e)))
+}
+
+/// The recording start time as Unix seconds, with microsecond precision.
+///
+/// COMTRADE times have no time zone, so they are read as UTC. The graphs show
+/// them in UTC too, so the axis shows the recorder's own clock time.
+fn start_time_seconds(comtrade: &Comtrade) -> f64 {
+    comtrade.start_time.and_utc().timestamp_micros() as f64 / 1_000_000.0
+}
+
+/// Seconds from the recording start to the trigger.
+/// Uses microseconds, because protection events need sub-millisecond precision.
+fn trigger_offset_seconds(comtrade: &Comtrade) -> f64 {
+    (comtrade.trigger_time - comtrade.start_time)
+        .num_microseconds()
+        .map_or(0.0, |us| us as f64 / 1_000_000.0)
+}
+
+/// Looks for a voltage sag: the sliding-window RMS dropping below 80% of the
+/// RMS of the first window (taken as the pre-fault, nominal level).
+///
+/// Missing samples (NaN) are skipped. Without that, one NaN would make the
+/// running sum NaN forever, and every later sag would be silently missed.
+///
+/// Returns the index of the sample where the sag was detected.
+fn detect_sag(values: &[f64]) -> Option<usize> {
+    let window = SAG_WINDOW.min(values.len());
+
+    // Running sum of squares and number of valid (non-NaN) samples in the window.
+    let mut sum_sq = 0.0;
+    let mut count = 0usize;
+    for &v in &values[..window] {
+        if !v.is_nan() {
+            sum_sq += v * v;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let sag_threshold = (sum_sq / count as f64).sqrt() * 0.8;
+
+    // Slide the window one sample at a time: add the new sample, drop the oldest.
+    for i in window..values.len() {
+        let (new, old) = (values[i], values[i - window]);
+        if !new.is_nan() {
+            sum_sq += new * new;
+            count += 1;
+        }
+        if !old.is_nan() {
+            sum_sq -= old * old;
+            count -= 1; // `old` was counted when it entered the window.
+        }
+        // Floating-point rounding can push the sum slightly below zero.
+        sum_sq = sum_sq.max(0.0);
+
+        if count > 0 && (sum_sq / count as f64).sqrt() < sag_threshold {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Builds the result sent to the frontend: channel data, timestamps and
+/// simple automated analysis. Never panics: every lookup uses `get` or `zip`.
+fn build_info(comtrade: &Comtrade) -> ComtradeInfo {
+    // Sample times from the library, in seconds since the first sample. The
+    // library uses the sampling rates, or the DAT timestamps when there is no
+    // fixed rate, and applies the timestamp multiplier. One entry per sample.
+    // The analysis below works on these relative times, so the notes give
+    // seconds from the recording start.
+    let timestamps = &comtrade.timestamps;
+
+    // The graphs get absolute times: the start time plus each relative time.
+    let start = start_time_seconds(comtrade);
+    let absolute_timestamps: Vec<f64> = timestamps.iter().map(|t| start + t).collect();
+
+    let analog_channels: Vec<SerializableAnalogChannel> = comtrade
+        .analog_channels
+        .iter()
+        .map(|ch| {
+            let n = ch.data.len();
+            SerializableAnalogChannel {
+                index: ch.config.index.get() as u32,
+                name: ch.config.name.clone(),
+                units: ch.config.units.clone(),
+                min_value: ch.config.min_value,
+                max_value: ch.config.max_value,
+                multiplier: ch.config.multiplier,
+                offset_adder: ch.config.offset_adder,
+                phase: ch.config.phase.clone(),
+                circuit_component_being_monitored: ch
+                    .config
+                    .circuit_component_being_monitored
+                    .clone(),
+                values: ch.data.iter().copied().map(nan_to_none).collect(),
+                primary_values: (0..n)
+                    .map(|i| ch.primary_value(i).and_then(nan_to_none))
+                    .collect(),
+                secondary_values: (0..n)
+                    .map(|i| ch.secondary_value(i).and_then(nan_to_none))
+                    .collect(),
+                scaling_mode: match ch.config.scaling_mode {
+                    comtrade::AnalogScalingMode::Primary => "Primary".to_string(),
+                    comtrade::AnalogScalingMode::Secondary => "Secondary".to_string(),
+                },
+                primary_factor: ch.config.primary_factor,
+                secondary_factor: ch.config.secondary_factor,
+                skew: ch.config.skew,
+                skew_timestamps: (0..n)
+                    .filter_map(|i| ch.timestamp_at(i, &absolute_timestamps))
+                    .collect(),
             }
+        })
+        .collect();
 
-            let decoded_cfg = cfg_raw.map(|b| {
-                let s = encoding.decode(b).0;
-                let mut lines: Vec<_> = s.lines().filter(|l| !l.trim().is_empty()).collect();
-                lines.push(""); // Add trailing blank line
-                lines.join("\r\n")
+    let digital_channels: Vec<SerializableDigitalChannel> = comtrade
+        .status_channels
+        .iter()
+        .map(SerializableDigitalChannel::from)
+        .collect();
+
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+    let mut analysis_notes = Vec::new();
+
+    let actual_total_channels = comtrade.analog_channels.len() + comtrade.status_channels.len();
+    if comtrade.declared_total_channels != actual_total_channels {
+        errors.push(format!(
+            "The total number of channels ({}) does not match the sum of analog ({}) and digital ({}) channels.",
+            comtrade.declared_total_channels,
+            comtrade.analog_channels.len(),
+            comtrade.status_channels.len()
+        ));
+    }
+
+    // Check frequency
+    if comtrade.line_frequency != 0.0
+        && (comtrade.line_frequency - 50.0).abs() > 1.0
+        && (comtrade.line_frequency - 60.0).abs() > 1.0
+    {
+        warnings.push(format!(
+            "Unexpected frequency detected ({} Hz).",
+            comtrade.line_frequency
+        ));
+    }
+
+    // Detect voltage sag on the first voltage channel that shows one.
+    let mut sag_time = None;
+    for ch in &comtrade.analog_channels {
+        let name = ch.config.name.to_lowercase();
+        let units = ch.config.units.to_lowercase();
+        if !(name.contains("v") || units == "v" || units == "kv") {
+            continue;
+        }
+        if let Some(&t) = detect_sag(&ch.data).and_then(|i| timestamps.get(i)) {
+            analysis_notes.push(format!(
+                "Possible voltage sag detected on channel '{}' at {:.4} s after recording start.",
+                ch.config.name, t
+            ));
+            sag_time = Some(t);
+            break;
+        }
+    }
+
+    // After a sag, look for the first trip signal (value 1) on a "trip" channel.
+    if let Some(sag_time) = sag_time {
+        let trip_time = comtrade
+            .status_channels
+            .iter()
+            .filter(|ch| ch.config.name.to_lowercase().contains("trip"))
+            .find_map(|ch| {
+                ch.data
+                    .iter()
+                    .zip(timestamps)
+                    .find(|&(&value, &t)| value == 1 && t > sag_time)
+                    .map(|(_, &t)| t)
             });
-            let decoded_hdr = hdr_raw.map(|b| encoding.decode(b).0);
-            let decoded_inf = inf_raw.map(|b| encoding.decode(b).0);
 
-            if let Some(cfg) = decoded_cfg {
-                let mut builder = ComtradeParserBuilder::new();
-                builder = builder.cfg_file(std::io::Cursor::new(cfg.into_bytes()));
-
-                if let Some(dat_bytes) = dat_raw {
-                    builder = builder.dat_file(std::io::Cursor::new(dat_bytes.to_vec()));
-                }
-
-                if let Some(hdr) = decoded_hdr {
-                    builder = builder.hdr_file(std::io::Cursor::new(hdr.into_owned().into_bytes()));
-                }
-
-                if let Some(inf) = decoded_inf {
-                    builder = builder.inf_file(std::io::Cursor::new(inf.into_owned().into_bytes()));
-                }
-
-                builder.build().parse()
-            } else {
-                panic!("No CFG section found in CFF file.");
-            }
-        } else if let (Some(cfg_data), Some(dat_data)) = (cfg_file, dat_file) {
-            let (decoded_cfg, _, _) = encoding.decode(&cfg_data);
-            let cfg_reader = std::io::Cursor::new(decoded_cfg.into_owned().into_bytes());
-            let dat_reader = std::io::Cursor::new(dat_data.into_vec()); // DAT file is binary
-            ComtradeParserBuilder::new()
-                .cfg_file(cfg_reader)
-                .dat_file(dat_reader)
-                .build()
-                .parse()
-        } else {
-            panic!(
-                "Invalid file combination: either a CFF file, or both a CFG and a DAT file must be provided."
-            );
-        }
-    });
-
-    match result {
-        Ok(Ok(comtrade)) => {
-            let trigger_timestamp = comtrade.trigger_time.and_utc().timestamp_micros() as f64 / 1_000_000.0;
-            let start_time_seconds = comtrade.start_time.and_utc().timestamp_micros() as f64 / 1_000_000.0;
-
-            let mut timestamps_us = Vec::new();
-            let mut current_time_us = comtrade.start_time.and_utc().timestamp_micros() as f64;
-            let mut last_end_sample = 0;
-
-            for rate_info in &comtrade.sampling_rates {
-                let period_us = 1_000_000.0 / rate_info.rate_hz as f64;
-                let num_samples_in_section = rate_info.end_sample_number - last_end_sample;
-
-                for _ in 0..num_samples_in_section {
-                    timestamps_us.push(current_time_us);
-                    current_time_us += period_us;
-                }
-                last_end_sample = rate_info.end_sample_number;
-            }
-
-            let timestamps: Vec<f64> = timestamps_us
-                .iter()
-                .map(|&t_us| t_us / 1_000_000.0)
-                .collect();
-
-            let analog_channels: Vec<SerializableAnalogChannel> = comtrade
-                .analog_channels
-                .iter()
-                .map(|ch| {
-                    let primary_values: Vec<f64> = (0..ch.data.len())
-                        .map(|i| ch.primary_value(i).unwrap_or(ch.data[i]))
-                        .collect();
-                    let secondary_values: Vec<f64> = (0..ch.data.len())
-                        .map(|i| ch.secondary_value(i).unwrap_or(ch.data[i]))
-                        .collect();
-                    let scaling_mode = match ch.config.scaling_mode {
-                        comtrade::AnalogScalingMode::Primary => "Primary".to_string(),
-                        comtrade::AnalogScalingMode::Secondary => "Secondary".to_string(),
-                    };
-                    let skew_timestamps: Vec<f64> = (0..ch.data.len())
-                        .map(|i| {
-                            ch.timestamp_at(i, &timestamps)
-                                .unwrap_or(timestamps[i])
-                        })
-                        .collect();
-
-                    SerializableAnalogChannel {
-                        index: ch.config.index.get() as u32,
-                        name: ch.config.name.clone(),
-                        units: ch.config.units.clone(),
-                        min_value: ch.config.min_value,
-                        max_value: ch.config.max_value,
-                        multiplier: ch.config.multiplier,
-                        offset_adder: ch.config.offset_adder,
-                        phase: ch.config.phase.clone(),
-                        circuit_component_being_monitored: ch
-                            .config
-                            .circuit_component_being_monitored
-                            .clone(),
-                        values: ch.data.clone(),
-                        primary_values,
-                        secondary_values,
-                        scaling_mode,
-                        primary_factor: ch.config.primary_factor,
-                        secondary_factor: ch.config.secondary_factor,
-                        skew: ch.config.skew,
-                        skew_timestamps,
-                    }
-                })
-                .collect();
-
-            let digital_channels: Vec<SerializableDigitalChannel> = comtrade
-                .status_channels
-                .iter()
-                .map(SerializableDigitalChannel::from)
-                .collect();
-
-            let mut warnings = Vec::new();
-            let mut errors = Vec::new();
-            let mut analysis_notes = Vec::new();
-
-            let actual_total_channels =
-                comtrade.analog_channels.len() + comtrade.status_channels.len();
-            if comtrade.declared_total_channels != actual_total_channels {
-                errors.push(format!(
-                    "The total number of channels ({}) does not match the sum of analog ({}) and digital ({}) channels.",
-                    comtrade.declared_total_channels,
-                    comtrade.analog_channels.len(),
-                    comtrade.status_channels.len()
+        match trip_time {
+            Some(trip_time) => {
+                analysis_notes.push(format!(
+                    "Relay trip signal detected at {:.4} s after recording start.",
+                    trip_time
+                ));
+                analysis_notes.push(format!(
+                    "Trip delay: {:.2} ms. Check if this is within acceptable limits.",
+                    (trip_time - sag_time) * 1000.0
                 ));
             }
-
-            // Check frequency
-            if comtrade.line_frequency != 0.0
-                && (comtrade.line_frequency - 50.0).abs() > 1.0
-                && (comtrade.line_frequency - 60.0).abs() > 1.0
-            {
-                warnings.push(format!(
-                    "Unexpected frequency detected ({} Hz).",
-                    comtrade.line_frequency
-                ));
-            }
-
-            // Detect voltage sag
-            let mut sag_detected = false;
-            let mut sag_start_time = 0.0;
-
-            for channel in &analog_channels {
-                let name = channel.name.to_lowercase();
-                let units = channel.units.to_lowercase();
-                if name.contains("v") || units == "v" || units == "kv" {
-                    let window_size = 50.min(channel.values.len());
-                    if window_size > 0 {
-                        let mut sum_sq_init = 0.0;
-                        for i in 0..window_size {
-                            sum_sq_init += channel.values[i] * channel.values[i];
-                        }
-                        let nominal_rms = (sum_sq_init / window_size as f64).sqrt();
-
-                        let sag_threshold = nominal_rms * 0.8;
-                        let mut sum_sq = 0.0;
-                        for i in 0..window_size {
-                            sum_sq += channel.values[i] * channel.values[i];
-                        }
-
-                        let mut rms = (sum_sq / window_size as f64).sqrt();
-                        if rms < sag_threshold {
-                            sag_detected = true;
-                            sag_start_time = timestamps[window_size - 1];
-                            analysis_notes.push(format!(
-                                "Possible voltage sag detected on channel '{}' at {:.4} seconds.",
-                                channel.name, sag_start_time - start_time_seconds
-                            ));
-                            break;
-                        }
-
-                        for i in window_size..channel.values.len() {
-                            sum_sq += channel.values[i] * channel.values[i];
-                            sum_sq -=
-                                channel.values[i - window_size] * channel.values[i - window_size];
-                            if sum_sq < 0.0 {
-                                sum_sq = 0.0;
-                            }
-                            rms = (sum_sq / window_size as f64).sqrt();
-                            if rms < sag_threshold {
-                                sag_detected = true;
-                                sag_start_time = timestamps[i];
-                                analysis_notes.push(format!("Possible voltage sag detected on channel '{}' at {:.4} seconds.", channel.name, sag_start_time - start_time_seconds));
-                                break;
-                            }
-                        }
-                        if sag_detected {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if sag_detected {
-                let mut trip_found = false;
-                for (digital_index, digital_channel) in digital_channels.iter().enumerate() {
-                    let name = digital_channel.name.to_lowercase();
-                    if name.contains("trip") {
-                        let Some(states) = comtrade.digital(digital_index) else {
-                            continue;
-                        };
-
-                        for (j, &val) in states.iter().enumerate() {
-                            if val == 1 {
-                                let trip_time = timestamps[j];
-                                if trip_time > sag_start_time {
-                                    trip_found = true;
-                                    let trip_delay = trip_time - sag_start_time;
-                                    analysis_notes.push(format!(
-                                        "Relay trip signal detected at {:.4} seconds.",
-                                        trip_time - start_time_seconds
-                                    ));
-                                    analysis_notes.push(format!("Trip delay: {:.2} ms. Check if this is within acceptable limits.", trip_delay * 1000.0));
-                                    break;
-                                }
-                            }
-                        }
-                        if trip_found {
-                            break;
-                        }
-                    }
-                }
-
-                if !trip_found {
-                    warnings.push("No trip signal detected after the voltage sag.".to_string());
-                }
-            }
-
-            let info = ComtradeInfo {
-                station: comtrade.station_name.clone(),
-                recording_device_id: comtrade.recording_device_id.clone(),
-                start_time: comtrade.start_time.to_string(),
-                trigger_time: comtrade.trigger_time.to_string(),
-                data_format: data_format_to_str(&comtrade.data_format).to_string(),
-                frequency: comtrade.line_frequency,
-                analog_channels,
-                digital_channels,
-                timestamps,
-                warnings,
-                errors,
-                analysis_notes,
-                trigger_timestamp,
-            };
-            serde_wasm_bindgen::to_value(&info)
-                .map_err(|e| WasmComtradeError::SerializationError(e.to_string()))
+            None => warnings.push("No trip signal detected after the voltage sag.".to_string()),
         }
-        Ok(Err(e)) => Err(WasmComtradeError::ParseError(format!("{:?}", e))),
-        Err(e) => {
-            let message = if let Some(s) = e.downcast_ref::<&'static str>() {
-                *s
-            } else if let Some(s) = e.downcast_ref::<String>() {
-                s
-            } else {
-                "A panic occurred while parsing the COMTRADE file. This may be due to a malformed file."
-            };
-            Err(WasmComtradeError::PanicError(message.to_string()))
-        }
+    }
+
+    ComtradeInfo {
+        station: comtrade.station_name.clone(),
+        recording_device_id: comtrade.recording_device_id.clone(),
+        start_time: comtrade.start_time.to_string(),
+        trigger_time: comtrade.trigger_time.to_string(),
+        data_format: data_format_to_str(&comtrade.data_format).to_string(),
+        frequency: comtrade.line_frequency,
+        analog_channels,
+        digital_channels,
+        timestamps: absolute_timestamps,
+        warnings,
+        errors,
+        analysis_notes,
+        trigger_timestamp: start + trigger_offset_seconds(comtrade),
     }
 }
 
@@ -511,58 +544,141 @@ pub fn start() {
 mod tests {
     use super::*;
 
+    /// Parses an in-memory CFG/DAT pair, like the frontend does.
+    fn parse(cfg: &str, dat: &str) -> Comtrade {
+        parse_files(
+            Some(cfg.as_bytes().into()),
+            Some(dat.as_bytes().into()),
+            None,
+            encoding_rs::UTF_8,
+        )
+        .expect("parse")
+    }
+
+    /// `nrates = 0`: no fixed sampling rate, times come from the DAT file (in µs).
+    /// Sample 3 has an empty VA field, which marks a missing sample.
+    /// The trigger is 1 ms after the start.
+    const CFG_NO_FIXED_RATE: &str = "STATION,DEV,1999\n\
+        2,1A,1D\n\
+        1,VA,A,Bus1,V,1.0,0.0,0,-32767,32767,1,1,P\n\
+        1,TRIP,,Bus1,0\n\
+        50\n\
+        0\n\
+        0,4\n\
+        01/01/2020,00:00:00.000000\n\
+        01/01/2020,00:00:00.001000\n\
+        ASCII\n\
+        1\n";
+    const DAT_NO_FIXED_RATE: &str = "1,0,100,0\n2,250,100,0\n3,500,,0\n4,1250,100,1\n";
+
+    /// 2020-01-01 00:00:00 UTC (the start time in the test files) as Unix seconds.
+    const START_2020: f64 = 1_577_836_800.0;
+
+    /// C1: this file used to panic (index out of bounds), which traps in WASM.
+    /// C2: times must come from the DAT file, and the trigger offset must keep µs.
+    /// The graph times are absolute: the start time plus the sample time. An
+    /// f64 Unix time has a resolution of about 0.24 µs, so compare within 1 µs.
+    #[test]
+    fn no_fixed_rate_uses_dat_timestamps() {
+        let info = build_info(&parse(CFG_NO_FIXED_RATE, DAT_NO_FIXED_RATE));
+        let expected = [0.0, 0.000_25, 0.000_5, 0.001_25];
+        assert_eq!(info.timestamps.len(), expected.len());
+        for (t, e) in info.timestamps.iter().zip(expected) {
+            assert!((t - START_2020 - e).abs() < 1e-6, "{t} != start + {e}");
+        }
+        assert!((info.trigger_timestamp - START_2020 - 0.001).abs() < 1e-6);
+        assert_eq!(info.analog_channels[0].skew_timestamps.len(), 4);
+    }
+
+    /// C3: a missing sample is sent as `None` (null in JS), not as NaN.
+    #[test]
+    fn missing_sample_is_none() {
+        let info = build_info(&parse(CFG_NO_FIXED_RATE, DAT_NO_FIXED_RATE));
+        let ch = &info.analog_channels[0];
+        assert_eq!(ch.values, vec![Some(100.0), Some(100.0), None, Some(100.0)]);
+        assert_eq!(ch.primary_values[2], None);
+        assert_eq!(ch.secondary_values[2], None);
+    }
+
+    /// C3: a NaN before the sag must not hide the sag.
+    #[test]
+    fn sag_is_detected_after_a_missing_sample() {
+        let mut values = vec![100.0; 300];
+        values[10] = f64::NAN; // Missing sample in the "nominal" window.
+        values[60] = f64::NAN; // Missing sample in the sliding part.
+        for v in &mut values[150..] {
+            *v = 10.0; // Deep sag.
+        }
+        let i = detect_sag(&values).expect("sag should be detected");
+        assert!((150..200).contains(&i), "sag detected at {i}");
+    }
+
+    #[test]
+    fn no_sag_on_steady_signal() {
+        assert_eq!(detect_sag(&[100.0; 300]), None);
+        assert_eq!(detect_sag(&[]), None);
+        assert_eq!(detect_sag(&[f64::NAN; 100]), None);
+    }
+
+    /// C1: bad input returns an error instead of panicking.
+    #[test]
+    fn invalid_input_returns_errors() {
+        let none = parse_files(None, None, None, encoding_rs::UTF_8);
+        assert!(matches!(none, Err(WasmComtradeError::InvalidFileCombination(_))));
+
+        let cff_without_cfg = parse_files(
+            None,
+            None,
+            Some(b"--- file type: DAT ASCII ---\n1,0,1\n".as_slice().into()),
+            encoding_rs::UTF_8,
+        );
+        assert!(matches!(cff_without_cfg, Err(WasmComtradeError::InvalidFileCombination(_))));
+    }
+
     #[test]
     fn test_split_cff() {
-        let cff_data = b"--- file type: CFG ---\nCFG CONTENT\n--- file type: DAT ---\nDAT CONTENT\n--- file type: INF ---\nINF CONTENT\n--- file type: HDR ---\nHDR CONTENT";
-        let re =
-            BytesRegex::new(r"(?im-u)^---\s*file type:\s*(?P<file_type>[a-z]+).*?---").unwrap();
+        let cff_data = b"--- file type: CFG ---\r\nCFG CONTENT\r\n--- file type: DAT ---\nDAT CONTENT\n--- file type: INF ---\nINF CONTENT\n--- file type: HDR ---\nHDR CONTENT";
+        let sections = split_cff(cff_data);
 
-        let mut cfg_raw = None;
-        let mut dat_raw = None;
-        let mut hdr_raw = None;
-        let mut inf_raw = None;
+        // Each section starts right after the header's line ending.
+        assert_eq!(sections.cfg.unwrap(), b"CFG CONTENT\r\n");
+        assert_eq!(sections.dat.unwrap(), b"DAT CONTENT\n");
+        assert_eq!(sections.inf.unwrap(), b"INF CONTENT\n");
+        assert_eq!(sections.hdr.unwrap(), b"HDR CONTENT");
+    }
 
-        let matches: Vec<_> = re.find_iter(cff_data).collect();
-        for i in 0..matches.len() {
-            let m = matches[i];
-            let header = &cff_data[m.start()..m.end()];
-            let caps = re.captures(header).unwrap();
-            let file_type = std::str::from_utf8(&caps["file_type"])
-                .unwrap()
-                .to_lowercase();
+    /// C4: a binary DAT section in a CFF file must not be shifted by the
+    /// header's line ending. Before the fix, every value was garbage.
+    #[test]
+    fn binary_cff_values_are_correct() {
+        let mut cff = b"--- file type: CFG ---\r\n\
+            STATION,DEV,2013\r\n\
+            2,1A,1D\r\n\
+            1,VA,A,Bus1,V,1.0,0.0,0,-32767,32767,1,1,P\r\n\
+            1,TRIP,,Bus1,0\r\n\
+            50\r\n\
+            1\r\n\
+            1000,3\r\n\
+            01/01/2020,00:00:00.000000\r\n\
+            01/01/2020,00:00:00.000000\r\n\
+            FLOAT32\r\n\
+            1\r\n\
+            0,0\r\n\
+            0,0\r\n\
+            --- file type: DAT FLOAT32: 42 ---\r\n"
+            .to_vec();
 
-            let next_start = if i + 1 < matches.len() {
-                matches[i + 1].start()
-            } else {
-                cff_data.len()
-            };
-
-            let content = &cff_data[m.end()..next_start];
-
-            match file_type.as_str() {
-                "cfg" => cfg_raw = Some(content),
-                "dat" => dat_raw = Some(content),
-                "hdr" => hdr_raw = Some(content),
-                "inf" => inf_raw = Some(content),
-                _ => {}
-            }
+        // Each record: sample number (u32), timestamp (u32), VA (f32), status bits (u16).
+        let expected = [1.5_f32, -2.25, 3.0];
+        for (i, value) in expected.iter().enumerate() {
+            cff.extend((i as u32 + 1).to_le_bytes());
+            cff.extend((i as u32 * 1000).to_le_bytes());
+            cff.extend(value.to_le_bytes());
+            cff.extend(0_u16.to_le_bytes());
         }
+        cff.extend(b"\r\n");
 
-        assert_eq!(
-            std::str::from_utf8(cfg_raw.unwrap()).unwrap().trim(),
-            "CFG CONTENT"
-        );
-        assert_eq!(
-            std::str::from_utf8(dat_raw.unwrap()).unwrap().trim(),
-            "DAT CONTENT"
-        );
-        assert_eq!(
-            std::str::from_utf8(inf_raw.unwrap()).unwrap().trim(),
-            "INF CONTENT"
-        );
-        assert_eq!(
-            std::str::from_utf8(hdr_raw.unwrap()).unwrap().trim(),
-            "HDR CONTENT"
-        );
+        let comtrade = parse_files(None, None, Some(cff.into()), encoding_rs::UTF_8).expect("parse");
+        assert_eq!(comtrade.analog_channels[0].data, vec![1.5, -2.25, 3.0]);
     }
 }
